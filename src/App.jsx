@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef, useMemo, useCallback } from "react";
 import { STORAGE_KEY, readLocalState, writeLocalState, requestPersistence, mirrorState, listBackups, exportBackup, lastExportTime, parseBackup } from "./storage.js";
 import { deriveLink, encryptMessage, publish, normalizeCode, isValidCode, formatCode, cryptoAvailable, MAX_MESSAGE_BYTES } from "./tvLink.js";
+import { fmtDuration, parseWorkoutImport, toStoredExercise, buildAiPrompt, buildSessionExport, buildRecentExport } from "./aiImport.js";
 
 const EXERCISE_LIBRARY = [
   { name: "Squat",                defaultSets: 3, defaultReps: 5, increment: 5,   category: "Lower" },
@@ -63,10 +64,10 @@ function defaultIncrementFor(name) {
   return EXERCISE_LIBRARY.find((e) => e.name === name)?.increment ?? 5;
 }
 
-function getExerciseSettings(state, name) {
+function getExerciseSettings(state, name, fallbackIncrement) {
   const stored = state.exerciseSettings?.[name] || {};
   return {
-    increment: stored.increment ?? defaultIncrementFor(name),
+    increment: stored.increment ?? fallbackIncrement ?? defaultIncrementFor(name),
     warmup: stored.warmup?.length ? stored.warmup : WARMUP_PROTOCOL,
   };
 }
@@ -148,8 +149,10 @@ function getExerciseStats(history, name) {
     if (!ex) return;
     const sets = ex.setsData?.length ? ex.setsData : (ex.weight ? [{ weight: ex.weight, reps: ex.reps }] : []);
     if (!sets.length) return;
+    const wm = markWarmups(sets);
     let volume = 0;
-    sets.forEach((set) => {
+    sets.forEach((set, i) => {
+      if (wm[i]) return;
       const w = set.weight || 0, r = set.reps || 0;
       volume += w * r;
       if (r >= 1 && (!heaviestSingle || w > heaviestSingle.weight)) heaviestSingle = { weight: w, date: s.date };
@@ -246,9 +249,6 @@ const MAJOR_LIFTS = [
 ];
 const uid = () => Math.random().toString(36).slice(2, 9);
 
-// Format a duration in seconds as m:ss.
-const fmtDuration = (sec) => `${Math.floor(sec / 60)}:${String(Math.round(sec) % 60).padStart(2, "0")}`;
-
 // Derive each set's rest time (seconds since the previously-completed set) from
 // completion timestamps, so the data stays correct even when sets are toggled.
 function computeRests(sets) {
@@ -299,7 +299,8 @@ function parseCSV(text, delim) {
 }
 
 // Parse a Strong export into a normalized, flat list of rep-based sets.
-function parseStrongCsv(text) {
+function parseStrongCsv(rawText) {
+  const text = String(rawText || "").replace(/^\uFEFF/, "");
   const delim = (text.split("\n")[0].match(/;/g) || []).length >= (text.split("\n")[0].match(/,/g) || []).length ? ";" : ",";
   const rows = parseCSV(text, delim).filter((r) => r.some((c) => c.trim() !== ""));
   if (rows.length < 2) throw new Error("File looks empty.");
@@ -373,156 +374,10 @@ function buildImportSessions(parsed, mapping) {
   return sessions.sort((a, b) => a.date - b.date);
 }
 
-// ---- Claude workout import (paste JSON) -----------------------------------
-// A companion format for programming a workout in a separate Claude chat and
-// importing it here. The other assistant produces a small JSON payload; this
-// normalizes it into either a ready-to-perform custom workout (an `exercises`
-// list) or a saved multi-day program (a `days` list). Field names are matched
-// leniently so the generated JSON doesn't have to be pixel-perfect.
-const toFiniteNum = (v) => {
-  if (typeof v === "number") return Number.isFinite(v) ? v : null;
-  if (typeof v === "string" && v.trim() !== "" && Number.isFinite(Number(v))) return Number(v);
-  return null;
-};
-
-function normalizeImportExercise(raw, idx) {
-  if (typeof raw === "string") raw = { name: raw };
-  if (!raw || typeof raw !== "object") throw new Error(`Exercise #${idx + 1} isn't valid.`);
-  const name = String(raw.name ?? raw.exercise ?? raw.lift ?? "").trim();
-  if (!name) throw new Error(`Exercise #${idx + 1} is missing a "name".`);
-
-  // Optional explicit per-set list. `sets` may itself be that list.
-  const detail = raw.setDetails || raw.setsData || raw.plan || (Array.isArray(raw.sets) ? raw.sets : null);
-  let plan = null;
-  if (Array.isArray(detail) && detail.length && typeof detail[0] === "object") {
-    plan = detail.map((s) => ({
-      weight: Math.max(0, toFiniteNum(s.weight ?? s.lbs ?? s.load) ?? 0),
-      reps: Math.max(1, Math.round(toFiniteNum(s.reps ?? s.rep) ?? 5)),
-    }));
-  }
-
-  let reps = Math.max(1, Math.round(toFiniteNum(raw.reps ?? raw.rep) ?? 5));
-  if (plan) {
-    const freq = {};
-    plan.forEach((s) => { freq[s.reps] = (freq[s.reps] || 0) + 1; });
-    reps = Number(Object.entries(freq).sort((a, b) => b[1] - a[1])[0][0]);
-  }
-  const weight = Math.max(0, toFiniteNum(raw.weight ?? raw.lbs ?? raw.load) ?? (plan ? Math.max(...plan.map((s) => s.weight)) : 0));
-  const setCount = plan ? plan.length : Math.max(1, Math.round(toFiniteNum(Array.isArray(raw.sets) ? null : raw.sets) ?? 3));
-  const increment = Math.max(0, toFiniteNum(raw.increment ?? raw.step) ?? defaultIncrementFor(name));
-  if (!plan) plan = Array.from({ length: setCount }, () => ({ weight, reps }));
-
-  // Optional custom warmup rows (applied when loading a single workout). Each
-  // row is a percentage of the work weight, an explicit weight, or bar-only —
-  // matching the app's in-workout warmup override shape.
-  let warmup = null;
-  const wRaw = raw.warmup || raw.warmups || raw.warmupSets;
-  if (Array.isArray(wRaw) && wRaw.length) {
-    warmup = wRaw.map((w) => {
-      if (typeof w === "string") w = String(w).toLowerCase() === "bar" ? { bar: true } : { pct: toFiniteNum(w) };
-      if (!w || typeof w !== "object") return null;
-      const wReps = Math.max(1, Math.round(toFiniteNum(w.reps ?? w.rep) ?? 5));
-      if (w.barOnly === true || w.bar === true || String(w.pct ?? w.percent ?? "").toLowerCase() === "bar")
-        return { pct: null, reps: wReps, weight: null, barOnly: true };
-      const explicit = toFiniteNum(w.weight ?? w.lbs ?? w.load);
-      if (explicit != null) return { pct: null, reps: wReps, weight: Math.max(0, explicit) };
-      let pct = toFiniteNum(w.pct ?? w.percent ?? w.percentage);
-      if (pct == null) return null;
-      if (pct > 2) pct = pct / 100; // accept 40 or 0.4
-      return { pct: Math.max(0, pct), reps: wReps, weight: null };
-    }).filter(Boolean);
-    if (!warmup.length) warmup = null;
-  }
-
-  return { name, sets: plan.length, reps, increment, weight, plan, warmup };
-}
-
-function parseWorkoutImport(text) {
-  const trimmed = (text || "").trim();
-  if (!trimmed) throw new Error("Paste the workout JSON to preview it.");
-  // Tolerate a pasted markdown ```json fenced block.
-  let body = trimmed;
-  const fence = body.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  if (fence) body = fence[1].trim();
-  let data;
-  try { data = JSON.parse(body); }
-  catch { throw new Error("That isn't valid JSON — copy the whole { … } block Claude produced."); }
-
-  if (Array.isArray(data)) data = { exercises: data }; // a bare array = a workout
-  if (!data || typeof data !== "object") throw new Error("Expected a JSON object.");
-
-  if (Array.isArray(data.days)) {
-    if (!data.days.length) throw new Error("This program has no days.");
-    const name = String(data.name ?? data.program ?? data.title ?? "Imported Program").trim() || "Imported Program";
-    const weights = {};
-    const days = data.days.map((d, di) => {
-      const fallback = String.fromCharCode(65 + di);
-      const label = String(d.label ?? d.day ?? fallback).trim().slice(0, 3).toUpperCase() || fallback;
-      const exRaw = d.exercises || d.lifts || [];
-      if (!Array.isArray(exRaw) || !exRaw.length) throw new Error(`Day "${label}" has no exercises.`);
-      const exercises = exRaw.map((e, ei) => normalizeImportExercise(e, ei));
-      exercises.forEach((e) => { if (e.weight > 0) weights[e.name] = e.weight; });
-      return { id: uid(), label, exercises };
-    });
-    return { type: "program", name, days, weights };
-  }
-
-  const exRaw = data.exercises || data.lifts;
-  if (!Array.isArray(exRaw) || !exRaw.length) throw new Error('Expected an "exercises" array — or a "days" array for a multi-day program.');
-  const name = String(data.name ?? data.title ?? "Imported Workout").trim() || "Imported Workout";
-  const exercises = exRaw.map((e, ei) => normalizeImportExercise(e, ei));
-  const weights = {};
-  exercises.forEach((e) => { if (e.weight > 0) weights[e.name] = e.weight; });
-  return { type: "workout", name, exercises, weights };
-}
-
-// Build a ready-to-paste prompt for another Claude chat: the JSON contract plus
-// the user's own lifts and recent numbers, so the generated workout uses real
-// exercise names and sensible starting weights.
-function buildClaudePrompt(state) {
-  const lifts = allExerciseNames(state).map((n) => {
-    const st = getExerciseStats(state.history, n);
-    const bits = [];
-    const w = state.weights?.[n];
-    if (w != null && w > 0) bits.push(`working ~${w}lb`);
-    if (st.heaviestSingle) bits.push(`1RM ${st.heaviestSingle.weight}lb`);
-    if (st.topFive) bits.push(`5RM ${st.topFive.weight}lb`);
-    return `- ${n}${bits.length ? ` — ${bits.join(", ")}` : ""}`;
-  }).join("\n");
-
-  return `I use a strength-training app and want you to program a workout for me to import into it.
-
-Reply with ONE JSON code block and nothing else, in this format:
-
-\`\`\`json
-{
-  "name": "Upper Body A",
-  "exercises": [
-    { "name": "Bench Press", "sets": 3, "reps": 5, "weight": 135, "increment": 2.5,
-      "warmup": [ { "bar": true, "reps": 10 }, { "pct": 50, "reps": 5 }, { "pct": 70, "reps": 3 } ] },
-    { "name": "Overhead Press", "sets": 3, "reps": 8, "weight": 65 },
-    { "name": "Barbell Curl", "setDetails": [ { "weight": 45, "reps": 10 }, { "weight": 55, "reps": 8 } ] }
-  ]
-}
-\`\`\`
-
-Rules:
-- Per exercise, "name" is required. "sets", "reps", "weight" (lb) and "increment" (lb added each session) are optional — sets defaults to 3, reps to 5.
-- Use "setDetails" instead of sets/reps/weight when the sets differ from one another (e.g. ramping weight).
-- Optional "warmup" (single-workout imports) is a list of warmup sets, each { "pct": 50, "reps": 5 } (percent of the work weight), { "weight": 45, "reps": 5 } (explicit lb), or { "bar": true, "reps": 10 }. Omit it to use the app's automatic warmup ramp.
-- To build a multi-day program instead of a single workout, use a top-level "days" array: { "name": "My Split", "days": [ { "label": "A", "exercises": [ … ] }, { "label": "B", "exercises": [ … ] } ] }.
-- Any exercise name works — brand-new lifts not in my list are created automatically; matching my existing names links their history and PRs.
-- All weights are in pounds.
-
-My exercises and recent numbers:
-${lifts || "- (no history yet — pick sensible starting weights)"}
-`;
-}
-
 // Seed a per-exercise increment for brand-new (non-library) imported exercises
-// that have no saved settings yet, so their +/- step and auto-progression honor
-// the imported value instead of the generic default. Existing settings and
-// known library lifts are left untouched.
+// that have no saved settings yet, so their +/- step honors the imported value
+// instead of the generic default. Existing settings and known library lifts
+// are left untouched.
 function seedImportedIncrements(state, exercises) {
   const next = { ...(state.exerciseSettings || {}) };
   exercises.forEach((e) => {
@@ -534,9 +389,9 @@ function seedImportedIncrements(state, exercises) {
   return next;
 }
 
-const defaultState = () => ({ weights: { ...DEFAULT_WEIGHTS }, history: [], programs: DEFAULT_PROGRAMS, activeProgram: "Starting Strength", currentDayIndex: 0, equipment: DEFAULT_EQUIPMENT, customWorkout: { exercises: [] }, exerciseSettings: {}, customExercises: [], programMode: false });
+const defaultState = () => ({ weights: { ...DEFAULT_WEIGHTS }, history: [], programs: DEFAULT_PROGRAMS, activeProgram: "Starting Strength", currentDayIndex: 0, equipment: DEFAULT_EQUIPMENT, customWorkout: { exercises: [] }, exerciseSettings: {}, customExercises: [], programMode: false, autoIncrement: false });
 // Fill in fields added in later versions so older saves/backups still load.
-const normalizeState = (saved) => ({ equipment: DEFAULT_EQUIPMENT, customWorkout: { exercises: [] }, exerciseSettings: {}, customExercises: [], programMode: false, ...saved, history: Array.isArray(saved.history) ? saved.history : [] });
+const normalizeState = (saved) => ({ equipment: DEFAULT_EQUIPMENT, customWorkout: { exercises: [] }, exerciseSettings: {}, customExercises: [], programMode: false, autoIncrement: false, ...saved, history: Array.isArray(saved.history) ? saved.history : [] });
 // loadFailed = data exists but couldn't be read; saving is blocked until the
 // user restores or explicitly starts fresh, so it is never overwritten.
 const initialLoad = () => {
@@ -568,6 +423,9 @@ const workoutStartTime = (completedSets) => {
   return Number.isFinite(min) ? min : null;
 };
 
+// Format a day label cleanly: short labels like "A" / "1" get a "DAY " prefix,
+// while descriptive labels like "Upper A" or "Push" are shown as-is.
+const formatDayTitle = (label) => (label && label.length <= 2 ? `DAY ${label}` : (label || "DAY"));
 
 // ---- TV dashboard snapshot -------------------------------------------------
 // Compact, self-contained description of the current workout for the TV page
@@ -587,18 +445,23 @@ function buildTvSnapshot({ state, exercises, completedSets, warmupDone, warmupOv
   const bar = eq.bars.find((b) => b.name === eq.activeBar) || eq.bars[0] || { weight: 45 };
   const pl = (w) => platesText(w, bar.weight, eq.plates);
   const ex = exercises.map((e) => {
-    const settings = getExerciseSettings(state, e.name);
-    const increment = settings.increment ?? e.increment;
+    const settings = getExerciseSettings(state, e.name, e.increment);
+    const increment = settings.increment;
     const unit = increment > 0 ? increment : 2.5;
-    const weight = state.weights[e.name] ?? 0;
+    const weight = e.weight != null ? e.weight : (state.weights[e.name] ?? 0);
     const light = !!(inCustom && lightDays[e.name]);
     const effWeight = light ? Math.round((Math.round((weight * 0.85) / unit) * unit) * 100) / 100 : weight;
     const effReps = light ? 5 : e.reps;
     const sets = completedSets[e.name]?.sets || e.plan || Array.from({ length: e.sets }, () => ({ weight: effWeight, reps: effReps }));
-    const warm = effWeight > 0 ? resolveWarmupRows(warmupOverrides[e.name] || defaultWarmupRows(settings.warmup), effWeight, bar.weight, increment) : [];
+    const baseWarmup = warmupOverrides[e.name] || (e.warmup?.length ? e.warmup : defaultWarmupRows(settings.warmup));
+    const warm = effWeight > 0 ? resolveWarmupRows(baseWarmup, effWeight, bar.weight, increment) : [];
     const wd = warmupDone[e.name] || {};
     return {
-      n: e.name, w: effWeight, r: effReps, ...(light ? { light: 1 } : {}),
+      n: e.name, w: effWeight, r: effReps,
+      ...(light ? { light: 1 } : {}),
+      ...(e.rpe ? { rpe: e.rpe } : {}),
+      ...(e.notes ? { note: e.notes } : {}),
+      ...(e.restSec ? { rest: e.restSec } : {}),
       wu: warm.map((row, i) => [row.weight, row.reps, wd[i] ? 1 : 0, pl(row.weight)]),
       s: sets.map((st) => [st.weight ?? 0, st.reps ?? 0, st.completed ? 1 : 0, st.completedAt || 0, pl(st.weight ?? 0)]),
     };
@@ -607,10 +470,14 @@ function buildTvSnapshot({ state, exercises, completedSets, warmupDone, warmupOv
 }
 
 // Shrinks a snapshot until its encrypted form fits in one relay message.
+const utf8Encoder = typeof TextEncoder !== "undefined" ? new TextEncoder() : null;
 function fitTvSnapshot(snap) {
-  const sizeOf = (o) => Math.ceil(((JSON.stringify(o).length + 28) * 4) / 3) + 8;
+  const byteLen = (str) => (utf8Encoder ? utf8Encoder.encode(str).length : str.length);
+  const sizeOf = (o) => Math.ceil(((byteLen(JSON.stringify(o)) + 28) * 4) / 3) + 8;
   if (sizeOf(snap) <= MAX_MESSAGE_BYTES) return snap;
-  let s = { ...snap, ex: snap.ex.map((e) => ({ ...e, wu: e.wu.map((w) => [w[0], w[1], w[2], ""]) })) };
+  let s = { ...snap, ex: snap.ex.map((e) => { const copy = { ...e }; delete copy.note; return copy; }) };
+  if (sizeOf(s) <= MAX_MESSAGE_BYTES) return s;
+  s = { ...s, ex: s.ex.map((e) => ({ ...e, wu: e.wu.map((w) => [w[0], w[1], w[2], ""]) })) };
   if (sizeOf(s) <= MAX_MESSAGE_BYTES) return s;
   s = { ...s, ex: s.ex.map((e) => ({ ...e, wu: [] })) };
   if (sizeOf(s) <= MAX_MESSAGE_BYTES) return s;
@@ -667,13 +534,18 @@ function TvLinkSection({ code, status, onPair, onUnpair }) {
 }
 
 // Numeric input that avoids the controlled-number quirk where leading zeros
-// (e.g. "03") stick around. Manages its own string while focused, strips
-// leading zeros as you type, and selects-all on focus so typing replaces.
+// (e.g. "03") stick around. Filters non-numeric characters, strips leading
+// zeros as you type, and selects-all on focus so typing replaces.
 function NumberInput({ value, onChange, integer = false, style, ...rest }) {
   const [text, setText] = useState(null);
   const display = text != null ? text : (value === "" || value == null ? "" : String(value));
   const handleChange = (e) => {
-    const raw = e.target.value.replace(/^(-?)0+(?=\d)/, "$1");
+    let raw = e.target.value.replace(integer ? /[^\d]/g : /[^\d.]/g, "");
+    if (!integer) {
+      const dot = raw.indexOf(".");
+      if (dot >= 0) raw = raw.slice(0, dot + 1) + raw.slice(dot + 1).replace(/\./g, "");
+    }
+    raw = raw.replace(/^0+(?=\d)/, "");
     setText(raw);
     const n = integer ? parseInt(raw, 10) : parseFloat(raw);
     onChange(Number.isFinite(n) ? n : 0);
@@ -708,17 +580,16 @@ function PlateLoadingDisplay({ weight, barWeight, plates }) {
   );
 }
 
-function WarmupSection({ workingWeight, equipment, protocol, rounding, initialDone, onDoneChange, override, onOverrideChange }) {
+function WarmupSection({ workingWeight, equipment, protocol, programmedWarmup, rounding, initialDone, onDoneChange, override, onOverrideChange }) {
   const [open, setOpen] = useState(true);
   const [editing, setEditing] = useState(false);
   const [done, setDone] = useState(() => initialDone || {});
   useEffect(() => { onDoneChange?.(done); }, [done, onDoneChange]);
   const bar = equipment.bars.find((b) => b.name === equipment.activeBar) || equipment.bars[0];
 
-  // The base rows (pct/reps/manual-weight) come from the current-workout
-  // override if the user has adjusted anything, otherwise from the exercise's
-  // saved protocol. Resolving turns percentages into concrete weights.
-  const baseRows = override || defaultWarmupRows(protocol);
+  // Base rows come from: (1) local in-workout override, (2) imported/programmed
+  // warmup for this exercise, or (3) the exercise's saved default protocol.
+  const baseRows = override || (programmedWarmup?.length ? programmedWarmup : defaultWarmupRows(protocol));
   const sets = resolveWarmupRows(baseRows, workingWeight, bar.weight, rounding);
   const customized = !!override;
 
@@ -730,7 +601,7 @@ function WarmupSection({ workingWeight, equipment, protocol, rounding, initialDo
   const commit = (rows) => onOverrideChange?.(rows.map((r) => ({ pct: r.pct, reps: r.reps, weight: r.weight, barOnly: r.barOnly })));
   const editRow = (i, patch) => commit(baseRows.map((r, idx) => idx === i ? { ...r, ...patch } : r));
   // Changing the percentage clears any manual weight so it tracks the % again.
-  const setPct = (i, pctInt) => editRow(i, { pct: pctInt / 100, weight: null });
+  const setPct = (i, pctInt) => editRow(i, pctInt > 0 ? { pct: pctInt / 100, weight: null } : { pct: null });
   const setWeight = (i, w) => editRow(i, { weight: w });
   const setReps = (i, r) => editRow(i, { reps: r });
   const addRow = () => {
@@ -756,7 +627,7 @@ function WarmupSection({ workingWeight, equipment, protocol, rounding, initialDo
           <button onClick={() => setEditing((e) => !e)} style={{ background: editing ? `${WARMUP_COLOR}18` : "none", border: `1px solid ${editing ? WARMUP_COLOR : "#3c3c3c"}`, borderRadius: 4, color: editing ? WARMUP_COLOR : "#909090", cursor: "pointer", fontFamily: "monospace", fontSize: 9, padding: "4px 10px", letterSpacing: 1 }}>{editing ? "✓ DONE" : "✎ EDIT"}</button>
         )}
         {open && customized && (
-          <button onClick={resetWarmup} title="Reset to this exercise's saved warmup" style={{ background: "none", border: "1px solid #3c3c3c", borderRadius: 4, color: "#909090", cursor: "pointer", fontFamily: "monospace", fontSize: 9, padding: "4px 8px", letterSpacing: 1 }}>RESET</button>
+          <button onClick={resetWarmup} title="Reset to this exercise's default warmup" style={{ background: "none", border: "1px solid #3c3c3c", borderRadius: 4, color: "#909090", cursor: "pointer", fontFamily: "monospace", fontSize: 9, padding: "4px 8px", letterSpacing: 1 }}>RESET</button>
         )}
       </div>
       {open && editing && (
@@ -772,7 +643,7 @@ function WarmupSection({ workingWeight, equipment, protocol, rounding, initialDo
                     {barOnly
                       ? <span style={{ color: WARMUP_COLOR, fontFamily: "monospace", fontSize: 10, minWidth: 28 }}>BAR</span>
                       : <span style={{ display: "flex", alignItems: "center", gap: 2 }}>
-                          <NumberInput integer value={Math.round(pct * 100)} onChange={(n) => setPct(i, n)} style={{ ...editInp, width: 34 }} />
+                          <NumberInput integer value={pct != null ? Math.round(pct * 100) : ""} placeholder="—" onChange={(n) => setPct(i, n)} style={{ ...editInp, width: 34 }} />
                           <span style={{ color: "#707070", fontFamily: "monospace", fontSize: 10 }}>%</span>
                         </span>}
                     <NumberInput value={weight} onChange={(n) => setWeight(i, n)} style={{ ...editInp, width: 48 }} />
@@ -780,12 +651,12 @@ function WarmupSection({ workingWeight, equipment, protocol, rounding, initialDo
                     <NumberInput integer value={reps} onChange={(n) => setReps(i, n)} style={{ ...editInp, width: 34 }} />
                     <span style={{ color: "#707070", fontFamily: "monospace", fontSize: 10 }}>r</span>
                   </div>
-                  <button onClick={() => removeRow(i)} disabled={sets.length <= 1} title="Remove this warmup set" style={{ width: 28, height: 28, borderRadius: 6, border: "1px solid #3c3c3c", background: "#1e1e1e", color: sets.length <= 1 ? "#3c3c3c" : "#e05252", cursor: sets.length <= 1 ? "default" : "pointer", fontSize: 13, flexShrink: 0 }}>✕</button>
+                  <button onClick={() => removeRow(i)} disabled={sets.length <= 1} title="Remove this warmup set" aria-label="Remove warmup set" style={{ width: 28, height: 28, borderRadius: 6, border: "1px solid #3c3c3c", background: "#1e1e1e", color: sets.length <= 1 ? "#3c3c3c" : "#e05252", cursor: sets.length <= 1 ? "default" : "pointer", fontSize: 13, flexShrink: 0 }}>✕</button>
                 </>
               ) : (
                 <>
                   <div style={{ display: "flex", gap: 8, alignItems: "center", minWidth: 0 }}>
-                    <span style={{ color: WARMUP_COLOR, fontFamily: "monospace", fontSize: 10, minWidth: 28 }}>{barOnly ? "BAR" : `${Math.round(pct * 100)}%`}</span>
+                    <span style={{ color: WARMUP_COLOR, fontFamily: "monospace", fontSize: 10, minWidth: 28 }}>{barOnly ? "BAR" : pct != null ? `${Math.round(pct * 100)}%` : "SET"}</span>
                     <span style={{ color: "#c0c0c0", fontWeight: 700, fontSize: 13 }}>{weight}lb</span>
                     <span style={{ color: "#707070", fontFamily: "monospace", fontSize: 10 }}>×</span>
                     <NumberInput integer value={reps} onChange={(n) => setReps(i, n)} style={repInp} />
@@ -793,7 +664,7 @@ function WarmupSection({ workingWeight, equipment, protocol, rounding, initialDo
                   </div>
                   <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                     <PlateLoadingDisplay weight={weight} barWeight={bar.weight} plates={equipment.plates} />
-                    <button onClick={() => toggle(i)} style={{ width: 28, height: 28, borderRadius: 6, border: `2px solid ${done[i] ? WARMUP_COLOR : "#4a4a4a"}`, background: done[i] ? WARMUP_COLOR : "transparent", color: done[i] ? "#0a0a0a" : "#4a4a4a", fontSize: 14, cursor: "pointer", transition: "all 0.15s", flexShrink: 0 }}>{done[i] ? "✓" : ""}</button>
+                    <button onClick={() => toggle(i)} aria-label={done[i] ? "Uncheck warmup set" : "Complete warmup set"} style={{ width: 28, height: 28, borderRadius: 6, border: `2px solid ${done[i] ? WARMUP_COLOR : "#4a4a4a"}`, background: done[i] ? WARMUP_COLOR : "transparent", color: done[i] ? "#0a0a0a" : "#4a4a4a", fontSize: 14, cursor: "pointer", transition: "all 0.15s", flexShrink: 0 }}>{done[i] ? "✓" : ""}</button>
                   </div>
                 </>
               )}
@@ -808,7 +679,7 @@ function WarmupSection({ workingWeight, equipment, protocol, rounding, initialDo
   );
 }
 
-function SetTracker({ sets, defaultReps, defaultWeight, onUpdate, initialSets, equipment }) {
+function SetTracker({ sets, defaultReps, defaultWeight, onUpdate, initialSets, equipment, targetRestSec }) {
   const bar = equipment?.bars.find((b) => b.name === equipment.activeBar) || equipment?.bars[0];
   const [setsData, setSetsData] = useState(
     () => (initialSets && initialSets.length)
@@ -857,27 +728,31 @@ function SetTracker({ sets, defaultReps, defaultWeight, onUpdate, initialSets, e
     return () => clearInterval(id);
   }, [resting, lastCompletedAt]);
   const restElapsed = resting ? Math.max(0, Math.round((nowTs - lastCompletedAt) / 1000)) : null;
+  const restReady = restElapsed != null && targetRestSec && restElapsed >= targetRestSec;
+  const restColor = restReady ? "#c8f542" : "#7eb8f7";
 
   const canRemove = setsData.length > 1;
   const inpStyle = { background: "#111", border: "1px solid #3c3c3c", borderRadius: 4, color: "#e0e0e0", textAlign: "center", fontSize: 14, fontWeight: 700, padding: "4px 0", fontFamily: "monospace", outline: "none" };
   return (
     <div style={{ marginTop: 10, display: "flex", flexDirection: "column", gap: 5 }}>
       {restElapsed != null && (
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", background: "rgba(126,184,247,0.08)", border: "1px solid #7eb8f7", borderRadius: 8, padding: "6px 12px" }}>
-          <span style={{ color: "#7eb8f7", fontFamily: "monospace", fontSize: 10, letterSpacing: 1 }}>⏱ RESTING</span>
-          <span style={{ color: "#7eb8f7", fontFamily: "monospace", fontSize: 16, fontWeight: 700, fontVariantNumeric: "tabular-nums" }}>{fmtDuration(restElapsed)}</span>
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", background: restReady ? "rgba(200,245,66,0.1)" : "rgba(126,184,247,0.08)", border: `1px solid ${restColor}`, borderRadius: 8, padding: "6px 12px" }}>
+          <span style={{ color: restColor, fontFamily: "monospace", fontSize: 10, letterSpacing: 1 }}>
+            {restReady ? `✓ REST READY · GOAL ${fmtDuration(targetRestSec)}` : targetRestSec ? `⏱ RESTING · GOAL ${fmtDuration(targetRestSec)}` : "⏱ RESTING"}
+          </span>
+          <span style={{ color: restColor, fontFamily: "monospace", fontSize: 16, fontWeight: 700, fontVariantNumeric: "tabular-nums" }}>{fmtDuration(restElapsed)}</span>
         </div>
       )}
       {setsData.map((set, i) => (
         <div key={i} style={{ background: set.completed ? "rgba(200,245,66,0.06)" : "#1a1a1a", border: `1px solid ${set.completed ? WORK_COLOR : "#383838"}`, borderLeft: `3px solid ${WORK_COLOR}`, borderRadius: 8, padding: "7px 10px", transition: "all 0.15s" }}>
           <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-            <button onClick={() => removeSet(i)} disabled={!canRemove} style={{ width: 26, height: 26, borderRadius: 4, border: "1px solid #383838", background: "transparent", color: canRemove ? "#909090" : "#383838", cursor: canRemove ? "pointer" : "default", fontSize: 15, flexShrink: 0, lineHeight: 1 }}>−</button>
+            <button onClick={() => removeSet(i)} disabled={!canRemove} aria-label="Remove set" style={{ width: 26, height: 26, borderRadius: 4, border: "1px solid #383838", background: "transparent", color: canRemove ? "#909090" : "#383838", cursor: canRemove ? "pointer" : "default", fontSize: 15, flexShrink: 0, lineHeight: 1 }}>−</button>
             <span style={{ color: "#707070", fontFamily: "monospace", fontSize: 10, minWidth: 14, textAlign: "center" }}>{i + 1}</span>
             <NumberInput value={set.weight} onChange={(n) => updateField(i, "weight", n)} style={{ ...inpStyle, width: 56 }} />
             <span style={{ color: "#707070", fontFamily: "monospace", fontSize: 10 }}>lb×</span>
             <NumberInput integer value={set.reps} onChange={(n) => updateField(i, "reps", n)} style={{ ...inpStyle, width: 32 }} />
             <span style={{ color: "#707070", fontFamily: "monospace", fontSize: 10, flex: 1 }}>r{set.restSec != null && <span style={{ color: "#7eb8f7", marginLeft: 6 }}>· rest {fmtDuration(set.restSec)}</span>}</span>
-            <button onClick={() => toggle(i)} style={{ width: 34, height: 34, borderRadius: 6, border: `2px solid ${set.completed ? "#c8f542" : "#4a4a4a"}`, background: set.completed ? "#c8f542" : "transparent", color: set.completed ? "#0a0a0a" : "#4a4a4a", fontSize: 16, cursor: "pointer", transition: "all 0.15s", flexShrink: 0 }}>{set.completed ? "✓" : ""}</button>
+            <button onClick={() => toggle(i)} aria-label={set.completed ? "Uncheck set" : "Complete set"} style={{ width: 34, height: 34, borderRadius: 6, border: `2px solid ${set.completed ? "#c8f542" : "#4a4a4a"}`, background: set.completed ? "#c8f542" : "transparent", color: set.completed ? "#0a0a0a" : "#4a4a4a", fontSize: 16, cursor: "pointer", transition: "all 0.15s", flexShrink: 0 }}>{set.completed ? "✓" : ""}</button>
           </div>
           {bar && set.weight > 0 && <div style={{ paddingLeft: 46, marginTop: 4 }}><PlateLoadingDisplay weight={set.weight} barWeight={bar.weight} plates={equipment.plates} /></div>}
         </div>
@@ -887,12 +762,12 @@ function SetTracker({ sets, defaultReps, defaultWeight, onUpdate, initialSets, e
   );
 }
 
-function ExerciseCard({ exercise, weight, onWeightChange, onComplete, equipment, settings, onOpenDetail, allowLightDay, lightDay, onLightDayToggle, initialSets, warmupDone, onWarmupDone, warmupOverride, onWarmupOverride }) {
+function ExerciseCard({ exercise, weight, onWeightChange, onComplete, equipment, settings, exerciseList = EXERCISE_LIBRARY, autoIncrement = false, onOpenDetail, allowLightDay, lightDay, onLightDayToggle, initialSets, warmupDone, onWarmupDone, warmupOverride, onWarmupOverride }) {
   const initialDone = !!(initialSets && initialSets.length && initialSets.every((s) => s.completed));
   const [done, setDone] = useState(initialDone);
-  const lib = EXERCISE_LIBRARY.find((e) => e.name === exercise.name);
-  const catColor = lib ? CATEGORY_COLORS[lib.category] : "#888";
-  const increment = settings?.increment ?? exercise.increment;
+  const lib = exerciseList.find((e) => e.name === exercise.name);
+  const catColor = (lib && CATEGORY_COLORS[lib.category]) || "#888";
+  const increment = settings?.increment ?? exercise.increment ?? 5;
   const handleUpdate = useCallback((isDone, setsData) => {
     setDone(isDone);
     onComplete(exercise.name, isDone, setsData);
@@ -915,28 +790,37 @@ function ExerciseCard({ exercise, weight, onWeightChange, onComplete, equipment,
           <span style={{ color: on ? "#7eb8f7" : "#707070" }}>{on ? `5 × ${lightWeight}lb · 85%` : "tap to enable"}</span>
         </button>
       )}
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start" }}>
-        <div>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 10 }}>
+        <div style={{ minWidth: 0 }}>
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
             <button onClick={() => onOpenDetail?.(exercise.name)} style={{ background: "none", border: "none", padding: 0, fontSize: 17, fontWeight: 700, color: done ? "#c8f542" : "#f0f0f0", letterSpacing: 1, cursor: onOpenDetail ? "pointer" : "default", textAlign: "left" }}>{exercise.name}</button>
-            {onOpenDetail && <button onClick={() => onOpenDetail(exercise.name)} title="History & settings" style={{ background: "none", border: "none", cursor: "pointer", fontSize: 13, color: "#707070", padding: 0 }}>📊</button>}
+            {onOpenDetail && <button onClick={() => onOpenDetail(exercise.name)} title="History & settings" aria-label={`View history for ${exercise.name}`} style={{ background: "none", border: "none", cursor: "pointer", fontSize: 13, color: "#707070", padding: 0 }}>📊</button>}
             {done && <span style={{ color: "#c8f542" }}>✓</span>}
           </div>
-          <div style={{ color: "#808080", fontSize: 11, marginTop: 2, fontFamily: "monospace" }}>{exercise.sets}×{exercise.reps} — +{exercise.increment}lb/session</div>
+          <div style={{ color: "#808080", fontSize: 11, marginTop: 2, fontFamily: "monospace", display: "flex", flexWrap: "wrap", gap: "2px 8px" }}>
+            <span>{exercise.sets}×{exercise.reps}{autoIncrement && increment > 0 ? ` · +${increment}lb` : ""}</span>
+            {exercise.rpe && <span style={{ color: "#f7a07e" }}>{exercise.rpe}</span>}
+            {exercise.restLabel && <span style={{ color: "#7eb8f7" }}>⏱ {exercise.restLabel}</span>}
+          </div>
         </div>
-        <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 4 }}>
+        <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 4, flexShrink: 0 }}>
           <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-            <button onClick={() => onWeightChange(Math.max(0, weight - increment))} style={{ width: 32, height: 32, borderRadius: 4, border: "1px solid #3c3c3c", background: "#1e1e1e", color: "#aaa", cursor: "pointer", fontSize: 18 }}>−</button>
+            <button onClick={() => onWeightChange(Math.max(0, weight - increment))} aria-label="Decrease weight" style={{ width: 32, height: 32, borderRadius: 4, border: "1px solid #3c3c3c", background: "#1e1e1e", color: "#aaa", cursor: "pointer", fontSize: 18 }}>−</button>
             <div style={{ minWidth: 56, textAlign: "center" }}>
               <div style={{ fontSize: 22, fontWeight: 700, color: "#c8f542" }}>{weight}</div>
               <div style={{ fontSize: 9, color: "#808080", fontFamily: "monospace" }}>LBS</div>
             </div>
-            <button onClick={() => onWeightChange(weight + increment)} style={{ width: 32, height: 32, borderRadius: 4, border: "1px solid #3c3c3c", background: "#1e1e1e", color: "#aaa", cursor: "pointer", fontSize: 18 }}>+</button>
+            <button onClick={() => onWeightChange(weight + increment)} aria-label="Increase weight" style={{ width: 32, height: 32, borderRadius: 4, border: "1px solid #3c3c3c", background: "#1e1e1e", color: "#aaa", cursor: "pointer", fontSize: 18 }}>+</button>
           </div>
         </div>
       </div>
-      {equipment && effWeight > 0 && <div style={{ marginTop: 12 }}><WarmupSection key={on ? "light" : "full"} workingWeight={effWeight} equipment={equipment} protocol={settings?.warmup} rounding={increment} initialDone={warmupDone} onDoneChange={handleWarmupDone} override={warmupOverride} onOverrideChange={handleWarmupOverride} /></div>}
-      <SetTracker sets={exercise.sets} defaultReps={effReps} defaultWeight={effWeight} onUpdate={handleUpdate} initialSets={initialSets} equipment={equipment} />
+      {exercise.notes && (
+        <div style={{ marginTop: 10, padding: "6px 10px", background: "#151515", border: "1px solid #2c2c2c", borderRadius: 6, color: "#b0b0b0", fontSize: 11, fontFamily: "monospace", lineHeight: 1.5 }}>
+          {exercise.notes}
+        </div>
+      )}
+      {equipment && effWeight > 0 && <div style={{ marginTop: 12 }}><WarmupSection key={on ? "light" : "full"} workingWeight={effWeight} equipment={equipment} protocol={settings?.warmup} programmedWarmup={exercise.warmup} rounding={increment} initialDone={warmupDone} onDoneChange={handleWarmupDone} override={warmupOverride} onOverrideChange={handleWarmupOverride} /></div>}
+      <SetTracker sets={exercise.sets} defaultReps={effReps} defaultWeight={effWeight} onUpdate={handleUpdate} initialSets={initialSets} equipment={equipment} targetRestSec={exercise.restSec} />
     </div>
   );
 }
@@ -970,21 +854,28 @@ function ProgramBuilder({ programs, editingName, onSave, onClose, exercises = EX
   const existing = editingName && programs[editingName];
   const [name, setName] = useState(editingName || "");
   const [days, setDays] = useState(() => existing ? JSON.parse(JSON.stringify(existing)) : [{ id: uid(), label: "A", exercises: [] }]);
-  const addDay = () => setDays((d) => [...d, { id: uid(), label: String.fromCharCode(65 + d.length), exercises: [] }]);
+  const addDay = () => setDays((d) => [...d, { id: uid(), label: String.fromCharCode(65 + (d.length % 26)), exercises: [] }]);
   const removeDay = (id) => setDays((d) => d.filter((x) => x.id !== id));
-  const updateLabel = (id, label) => setDays((d) => d.map((x) => x.id === id ? { ...x, label: label.slice(0, 3).toUpperCase() } : x));
+  const updateLabel = (id, label) => setDays((d) => d.map((x) => x.id === id ? { ...x, label: label.slice(0, 24) } : x));
   const addExercise = (dayId, exName) => { const lib = exercises.find((e) => e.name === exName) || { defaultSets: 3, defaultReps: 5, increment: 5 }; setDays((d) => d.map((day) => day.id !== dayId ? day : { ...day, exercises: [...day.exercises, { name: exName, sets: lib.defaultSets, reps: lib.defaultReps, increment: lib.increment }] })); };
   const removeExercise = (dayId, exName) => setDays((d) => d.map((day) => day.id !== dayId ? day : { ...day, exercises: day.exercises.filter((e) => e.name !== exName) }));
   const updateField = (dayId, exName, field, val) => setDays((d) => d.map((day) => day.id !== dayId ? day : { ...day, exercises: day.exercises.map((e) => e.name !== exName ? e : { ...e, [field]: val }) }));
   const moveEx = (dayId, exName, dir) => setDays((d) => d.map((day) => { if (day.id !== dayId) return day; const exes = [...day.exercises]; const idx = exes.findIndex((e) => e.name === exName); const next = idx + dir; if (next < 0 || next >= exes.length) return day; [exes[idx], exes[next]] = [exes[next], exes[idx]]; return { ...day, exercises: exes }; }));
-  const handleSave = () => { if (!name.trim()) return alert("Enter a program name"); if (!days.length) return alert("Add at least one day"); if (days.some((d) => !d.exercises.length)) return alert("Every day needs at least one exercise"); onSave(name.trim(), days); };
+  const handleSave = () => {
+    const trimmed = name.trim();
+    if (!trimmed) return alert("Enter a program name");
+    if (trimmed !== editingName && programs[trimmed] && !confirm(`Replace existing program "${trimmed}"?`)) return;
+    if (!days.length) return alert("Add at least one day");
+    if (days.some((d) => !d.exercises.length)) return alert("Every day needs at least one exercise");
+    onSave(trimmed, days.map((d, i) => ({ ...d, label: d.label.trim() || String.fromCharCode(65 + (i % 26)) })), editingName);
+  };
   const inp = (extra = {}) => ({ background: "#080808", border: "1px solid #3c3c3c", borderRadius: 6, color: "#f0f0f0", fontFamily: "monospace", fontSize: 12, padding: "6px 10px", outline: "none", ...extra });
   return (
     <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.97)", zIndex: 100, overflowY: "auto" }}>
       <div style={{ maxWidth: 600, margin: "0 auto", padding: "20px 16px 100px" }}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 20 }}>
           <div style={{ fontSize: 20, fontWeight: 900, color: "#c8f542", letterSpacing: 2 }}>{editingName ? "EDIT PROGRAM" : "NEW PROGRAM"}</div>
-          <button onClick={onClose} style={{ background: "none", border: "none", color: "#909090", cursor: "pointer", fontSize: 24, padding: "4px 8px" }}>✕</button>
+          <button onClick={onClose} aria-label="Close" style={{ background: "none", border: "none", color: "#909090", cursor: "pointer", fontSize: 24, padding: "4px 8px" }}>✕</button>
         </div>
         <div style={{ marginBottom: 16 }}>
           <div style={{ fontSize: 10, color: "#808080", fontFamily: "monospace", marginBottom: 6 }}>PROGRAM NAME</div>
@@ -992,10 +883,10 @@ function ProgramBuilder({ programs, editingName, onSave, onClose, exercises = EX
         </div>
         {days.map((day) => (
           <div key={day.id} style={{ background: "#1d1d1d", border: "1px solid #383838", borderRadius: 10, padding: 14, marginBottom: 10 }}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
-              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10, gap: 8 }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 8, flex: 1 }}>
                 <span style={{ fontSize: 10, color: "#808080", fontFamily: "monospace" }}>LABEL</span>
-                <input value={day.label} onChange={(e) => updateLabel(day.id, e.target.value)} style={{ ...inp({ width: 50, textAlign: "center", fontSize: 18, color: "#c8f542", fontWeight: 900, padding: "4px 8px" }) }} />
+                <input value={day.label} onChange={(e) => updateLabel(day.id, e.target.value)} placeholder="A, Upper 1..." style={{ ...inp({ flex: 1, maxWidth: 180, fontSize: 15, color: "#c8f542", fontWeight: 900, padding: "4px 10px" }) }} />
               </div>
               {days.length > 1 && <button onClick={() => removeDay(day.id)} style={{ background: "none", border: "1px solid #3c3c3c", borderRadius: 4, color: "#909090", cursor: "pointer", padding: "5px 10px", fontFamily: "monospace", fontSize: 10 }}>REMOVE</button>}
             </div>
@@ -1033,22 +924,34 @@ function ProgramBuilder({ programs, editingName, onSave, onClose, exercises = EX
   );
 }
 
-function SessionCard({ session: s, prKeys, onSaveAsProgram, onRepeat }) {
+function SessionCard({ session: s, prKeys, onSaveAsProgram, onRepeat, onEdit, onDelete }) {
+  const [copied, setCopied] = useState(false);
+  const copyForAi = async () => {
+    const text = buildSessionExport(s, { markWarmups });
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1800);
+    } catch {
+      window.prompt("Copy workout log for your AI:", text);
+    }
+  };
+  const showDay = s.dayLabel && s.dayLabel !== "Custom" && s.dayLabel !== s.programName;
+  const actionBtn = (color) => ({ background: "none", border: "1px solid #3c3c3c", borderRadius: 5, color, cursor: "pointer", padding: "3px 7px", fontFamily: "monospace", fontSize: 9, fontWeight: 700, letterSpacing: 0.5 });
   return (
     <div style={{ background: "#1c1c1c", border: "1px solid #383838", borderRadius: 10, padding: "14px 18px" }}>
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8, gap: 8 }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", marginBottom: 6, gap: 8 }}>
         <span style={{ color: "#c8f542", fontWeight: 700, fontSize: 14 }}>
-          {s.programName}{s.dayLabel ? ` — DAY ${s.dayLabel}` : ""}
+          {s.programName}{showDay ? ` — ${formatDayTitle(s.dayLabel)}` : ""}
           {s.imported && <span style={{ color: "#707070", fontSize: 9, fontFamily: "monospace", marginLeft: 6, border: "1px solid #383838", borderRadius: 3, padding: "1px 5px" }}>IMPORTED</span>}
         </span>
-        <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
-          <span style={{ color: "#707070", fontSize: 11, fontFamily: "monospace" }}>{new Date(s.date).toLocaleDateString()}</span>
-          {onRepeat && <button onClick={() => onRepeat(s)} title="Do this workout again (same exercises & weights)" style={{ background: "none", border: "1px solid #3c3c3c", borderRadius: 5, color: "#c8f542", cursor: "pointer", padding: "3px 8px", fontFamily: "monospace", fontSize: 9, fontWeight: 700, letterSpacing: 1 }}>↻ REPEAT</button>}
-          {onSaveAsProgram && <button onClick={() => onSaveAsProgram(s)} title="Save this workout as a program day" style={{ background: "none", border: "1px solid #3c3c3c", borderRadius: 5, color: "#7eb8f7", cursor: "pointer", padding: "3px 8px", fontFamily: "monospace", fontSize: 9, fontWeight: 700, letterSpacing: 1 }}>+ PROGRAM</button>}
-        </div>
+        <span style={{ color: "#707070", fontSize: 11, fontFamily: "monospace", flexShrink: 0 }}>{new Date(s.date).toLocaleDateString()}</span>
       </div>
-      {s.exercises.map((ex) => (
-        <div key={ex.name} style={{ marginBottom: 4 }}>
+      {s.notes && (
+        <div style={{ fontSize: 11, color: "#9a9a9a", fontFamily: "monospace", marginBottom: 8, lineHeight: 1.4 }}>{s.notes}</div>
+      )}
+      {s.exercises.map((ex, exIdx) => (
+        <div key={`${ex.name}-${exIdx}`} style={{ marginBottom: 4 }}>
           <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11, fontFamily: "monospace" }}>
             <span style={{ color: "#aaa" }}>{ex.name}</span>
             {!ex.setsData?.length && <span style={{ color: "#808080" }}>{ex.sets}×{ex.reps} @ {ex.weight}lb</span>}
@@ -1065,16 +968,32 @@ function SessionCard({ session: s, prKeys, onSaveAsProgram, onRepeat }) {
           ); })()}
         </div>
       ))}
+      <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 10, paddingTop: 8, borderTop: "1px solid #2a2a2a" }}>
+        <button onClick={copyForAi} title="Copy workout summary to paste into Gemini / AI" style={{ ...actionBtn(copied ? "#0a0a0a" : "#c8f542"), background: copied ? "#c8f542" : "none", borderColor: copied ? "#c8f542" : "#3c3c3c" }}>{copied ? "✓ COPIED" : "⧉ AI LOG"}</button>
+        {onRepeat && <button onClick={() => onRepeat(s)} title="Do this workout again (same exercises & weights)" style={actionBtn("#c8f542")}>↻ REPEAT</button>}
+        {onSaveAsProgram && <button onClick={() => onSaveAsProgram(s)} title="Save this workout as a program day" style={actionBtn("#7eb8f7")}>+ PROGRAM</button>}
+        {onEdit && <button onClick={() => onEdit(s)} title="Edit sets or notes" style={actionBtn("#aaa")}>✎ EDIT</button>}
+        {onDelete && <button onClick={() => onDelete(s)} title="Delete this workout" aria-label="Delete workout" style={{ ...actionBtn("#e05252"), marginLeft: "auto" }}>✕</button>}
+      </div>
     </div>
   );
 }
 
-function HistoryView({ history, onSaveAsProgram, onRepeat }) {
+const HISTORY_PAGE = 30;
+function HistoryView({ history, onSaveAsProgram, onRepeat, onEdit, onDelete }) {
   const prKeys = useMemo(() => computePrSetKeys(history), [history]);
+  const [limit, setLimit] = useState(HISTORY_PAGE);
+  const reversed = useMemo(() => [...history].reverse(), [history]);
   if (!history.length) return <div style={{ textAlign: "center", color: "#707070", padding: "60px 0", fontFamily: "monospace", fontSize: 12 }}>NO SESSIONS LOGGED YET</div>;
+  const visible = reversed.slice(0, limit);
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-      {[...history].reverse().map((s, i) => <SessionCard key={i} session={s} prKeys={prKeys} onSaveAsProgram={onSaveAsProgram} onRepeat={onRepeat} />)}
+      {visible.map((s, i) => <SessionCard key={s.id || s.srcId || `${s.date}-${i}`} session={s} prKeys={prKeys} onSaveAsProgram={onSaveAsProgram} onRepeat={onRepeat} onEdit={onEdit} onDelete={onDelete} />)}
+      {reversed.length > limit && (
+        <button onClick={() => setLimit((n) => n + HISTORY_PAGE)} style={{ width: "100%", padding: 12, background: "#1c1c1c", border: "1px solid #3c3c3c", borderRadius: 8, color: "#c8f542", fontFamily: "monospace", fontSize: 11, fontWeight: 700, cursor: "pointer", letterSpacing: 1 }}>
+          SHOW MORE ({reversed.length - limit} remaining)
+        </button>
+      )}
     </div>
   );
 }
@@ -1085,7 +1004,7 @@ const calToday = () => { const d = new Date(); return { y: d.getFullYear(), m: d
 
 // Month calendar of past workouts. Days with workouts are marked; tapping one
 // shows that day's session details below.
-function CalendarView({ history, onSaveAsProgram, onRepeat }) {
+function CalendarView({ history, onSaveAsProgram, onRepeat, onEdit, onDelete }) {
   const prKeys = useMemo(() => computePrSetKeys(history), [history]);
   const byDay = useMemo(() => {
     const m = {};
@@ -1155,7 +1074,7 @@ function CalendarView({ history, onSaveAsProgram, onRepeat }) {
           <div onClick={() => setPopover(null)} style={{ position: "fixed", inset: 0, zIndex: 120 }} />
           <div style={{ position: "fixed", left: popover.left, width: popover.width, ...(popover.below ? { top: popover.top } : { bottom: popover.bottom }), maxHeight: popover.maxHeight, overflowY: "auto", zIndex: 121, background: "#161616", border: "1px solid #c8f542", borderRadius: 12, padding: 10, boxShadow: "0 10px 34px rgba(0,0,0,0.7)", display: "flex", flexDirection: "column", gap: 8 }}>
             <div style={{ position: "absolute", left: popover.arrowLeft - 7, width: 0, height: 0, borderLeft: "7px solid transparent", borderRight: "7px solid transparent", ...(popover.below ? { top: -7, borderBottom: "7px solid #c8f542" } : { bottom: -7, borderTop: "7px solid #c8f542" }) }} />
-            {sessions.map((s, i) => <SessionCard key={i} session={s} prKeys={prKeys} onSaveAsProgram={onSaveAsProgram ? (x) => { setPopover(null); onSaveAsProgram(x); } : undefined} onRepeat={onRepeat ? (x) => { setPopover(null); onRepeat(x); } : undefined} />)}
+            {sessions.map((s, i) => <SessionCard key={s.id || s.srcId || `${s.date}-${i}`} session={s} prKeys={prKeys} onSaveAsProgram={onSaveAsProgram ? (x) => { setPopover(null); onSaveAsProgram(x); } : undefined} onRepeat={onRepeat ? (x) => { setPopover(null); onRepeat(x); } : undefined} onEdit={onEdit ? (x) => { setPopover(null); onEdit(x); } : undefined} onDelete={onDelete ? (x) => { setPopover(null); onDelete(x); } : undefined} />)}
           </div>
         </>
       ); })()}
@@ -1163,56 +1082,67 @@ function CalendarView({ history, onSaveAsProgram, onRepeat }) {
   );
 }
 
-function RecordsView({ history }) {
+function RecordsView({ history, exerciseList = EXERCISE_LIBRARY }) {
+  const rows = useMemo(() => MAJOR_LIFTS.map((lift) => {
+    let single = null, five = null, catColor = "#9a9a9a";
+    lift.names.forEach((nm) => {
+      const libCat = exerciseList.find((e) => e.name === nm)?.category;
+      if (libCat && CATEGORY_COLORS[libCat]) catColor = CATEGORY_COLORS[libCat];
+      const st = getExerciseStats(history, nm);
+      if (st.heaviestSingle && (!single || st.heaviestSingle.weight > single.weight)) single = st.heaviestSingle;
+      if (st.topFive && (!five || st.topFive.weight > five.weight)) five = st.topFive;
+    });
+    return { label: lift.label, single, five, catColor };
+  }), [history, exerciseList]);
   return (
     <div>
       <div style={{ fontSize: 22, fontWeight: 900, letterSpacing: 2, marginBottom: 6 }}>RECORDS</div>
       <div style={{ fontSize: 11, color: "#707070", fontFamily: "monospace", marginBottom: 18 }}>current single-rep & 5-rep PRs for the major lifts</div>
       <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-        {MAJOR_LIFTS.map((lift) => {
-          let single = null, five = null, catColor = "#9a9a9a";
-          lift.names.forEach((nm) => {
-            const libCat = EXERCISE_LIBRARY.find((e) => e.name === nm)?.category;
-            if (libCat && CATEGORY_COLORS[libCat]) catColor = CATEGORY_COLORS[libCat];
-            const st = getExerciseStats(history, nm);
-            if (st.heaviestSingle && (!single || st.heaviestSingle.weight > single.weight)) single = st.heaviestSingle;
-            if (st.topFive && (!five || st.topFive.weight > five.weight)) five = st.topFive;
-          });
-          return (
-            <div key={lift.label} style={{ background: "#181818", border: "1px solid #383838", borderLeft: `3px solid ${catColor}`, borderRadius: 10, padding: "14px 16px" }}>
-              <div style={{ fontSize: 16, fontWeight: 800, color: "#e8e8e8", marginBottom: 10 }}>{lift.label}</div>
-              <div style={{ display: "flex", gap: 10 }}>
-                <PrCard label="HEAVIEST SINGLE" value={single ? `${single.weight}lb` : ""} sub={single ? new Date(single.date).toLocaleDateString() : "no sets logged yet"} />
-                <PrCard label="TOP SET OF 5" value={five ? `${five.weight}lb` : ""} sub={five ? new Date(five.date).toLocaleDateString() : "no 5-rep sets logged"} />
-              </div>
+        {rows.map(({ label, single, five, catColor }) => (
+          <div key={label} style={{ background: "#181818", border: "1px solid #383838", borderLeft: `3px solid ${catColor}`, borderRadius: 10, padding: "14px 16px" }}>
+            <div style={{ fontSize: 16, fontWeight: 800, color: "#e8e8e8", marginBottom: 10 }}>{label}</div>
+            <div style={{ display: "flex", gap: 10 }}>
+              <PrCard label="HEAVIEST SINGLE" value={single ? `${single.weight}lb` : ""} sub={single ? new Date(single.date).toLocaleDateString() : "no sets logged yet"} />
+              <PrCard label="TOP SET OF 5" value={five ? `${five.weight}lb` : ""} sub={five ? new Date(five.date).toLocaleDateString() : "no 5-rep sets logged"} />
             </div>
-          );
-        })}
+          </div>
+        ))}
       </div>
     </div>
   );
 }
 
-function EquipmentView({ equipment, onUpdate, notifPermission, onEnableNotifications, programMode, onToggleProgramMode }) {
+function EquipmentView({ equipment, onUpdate, notifPermission, onEnableNotifications, programMode, onToggleProgramMode, autoIncrement, onToggleAutoIncrement }) {
   const updateBar = (name) => onUpdate({ ...equipment, activeBar: name });
   const updateCount = (weight, delta) => onUpdate({
     ...equipment,
     plates: equipment.plates.map((p) => p.weight === weight ? { ...p, count: Math.max(0, p.count + delta) } : p),
   });
+  const toggleBtn = (on, onClick, label) => (
+    <button role="switch" aria-checked={on} aria-label={label} onClick={onClick} style={{ flexShrink: 0, width: 52, height: 30, borderRadius: 15, border: "none", background: on ? "#c8f542" : "#3a3a3a", cursor: "pointer", position: "relative", transition: "background 0.15s" }}>
+      <span style={{ position: "absolute", top: 3, left: on ? 25 : 3, width: 24, height: 24, borderRadius: "50%", background: on ? "#0a0a0a" : "#e0e0e0", transition: "left 0.15s" }} />
+    </button>
+  );
   return (
     <div>
       <div style={{ fontSize: 22, fontWeight: 900, letterSpacing: 2, marginBottom: 16 }}>SETTINGS</div>
 
-      <div style={{ marginBottom: 24 }}>
-        <div style={{ fontSize: 10, color: "#808080", fontFamily: "monospace", letterSpacing: 1, marginBottom: 8 }}>TRAINING MODE</div>
+      <div style={{ marginBottom: 24, display: "flex", flexDirection: "column", gap: 8 }}>
+        <div style={{ fontSize: 10, color: "#808080", fontFamily: "monospace", letterSpacing: 1 }}>TRAINING MODE</div>
         <div style={{ background: "#1c1c1c", border: "1px solid #383838", borderRadius: 8, padding: "12px 14px", display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
           <div>
             <div style={{ fontSize: 12, color: "#d0d0d0", fontWeight: 700 }}>Recurring program</div>
             <div style={{ fontSize: 10, color: "#707070", fontFamily: "monospace", marginTop: 3, lineHeight: 1.5 }}>Follow a program's days in sequence. Off = every session is a custom workout.</div>
           </div>
-          <button onClick={() => onToggleProgramMode(!programMode)} style={{ flexShrink: 0, width: 52, height: 30, borderRadius: 15, border: "none", background: programMode ? "#c8f542" : "#3a3a3a", cursor: "pointer", position: "relative", transition: "background 0.15s" }}>
-            <span style={{ position: "absolute", top: 3, left: programMode ? 25 : 3, width: 24, height: 24, borderRadius: "50%", background: programMode ? "#0a0a0a" : "#e0e0e0", transition: "left 0.15s" }} />
-          </button>
+          {toggleBtn(programMode, () => onToggleProgramMode(!programMode), "Recurring program")}
+        </div>
+        <div style={{ background: "#1c1c1c", border: "1px solid #383838", borderRadius: 8, padding: "12px 14px", display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
+          <div>
+            <div style={{ fontSize: 12, color: "#d0d0d0", fontWeight: 700 }}>Auto-increment weights</div>
+            <div style={{ fontSize: 10, color: "#707070", fontFamily: "monospace", marginTop: 3, lineHeight: 1.5 }}>Automatically add each lift's increment on finish. Keep off when using AI-programmed weights.</div>
+          </div>
+          {toggleBtn(autoIncrement, () => onToggleAutoIncrement(!autoIncrement), "Auto-increment weights")}
         </div>
       </div>
 
@@ -1377,10 +1307,10 @@ function ExerciseChart({ sessions }) {
   );
 }
 
-function ExerciseDetailView({ name, history, settings, onUpdateSettings, onBack }) {
-  const lib = EXERCISE_LIBRARY.find((e) => e.name === name);
-  const catColor = lib ? CATEGORY_COLORS[lib.category] : "#888";
-  const stats = getExerciseStats(history, name);
+function ExerciseDetailView({ name, history, settings, exerciseList = EXERCISE_LIBRARY, onUpdateSettings, onBack }) {
+  const lib = exerciseList.find((e) => e.name === name);
+  const catColor = (lib && CATEGORY_COLORS[lib.category]) || "#888";
+  const stats = useMemo(() => getExerciseStats(history, name), [history, name]);
   const prKeys = useMemo(() => computePrSetKeys(history), [history]);
   const warmup = settings.warmup;
 
@@ -1404,7 +1334,7 @@ function ExerciseDetailView({ name, history, settings, onUpdateSettings, onBack 
         <span style={{ width: 10, height: 10, borderRadius: 3, background: catColor }} />
         <div style={{ fontSize: 24, fontWeight: 900, letterSpacing: 1 }}>{name}</div>
       </div>
-      {lib && <div style={{ fontSize: 11, color: "#707070", fontFamily: "monospace", marginBottom: 18 }}>{lib.category.toUpperCase()}</div>}
+      {lib?.category && <div style={{ fontSize: 11, color: "#707070", fontFamily: "monospace", marginBottom: 18 }}>{lib.category.toUpperCase()}</div>}
 
       {/* PRs */}
       <div style={sectionLabel}>PERSONAL RECORDS</div>
@@ -1610,94 +1540,121 @@ function ImportModal({ existingHistory, onConfirm, onClose }) {
 }
 
 // One exercise line in the workout-import preview. Shows per-set detail when
-// the sets vary, otherwise a compact sets×reps @ weight summary.
-function ImportExRow({ ex, showWarmup }) {
+// the sets vary, otherwise a compact sets×reps @ weight summary, plus warmups and cues.
+function ImportExRow({ ex }) {
   const varied = ex.plan && ex.plan.some((s) => s.weight !== ex.plan[0].weight || s.reps !== ex.plan[0].reps);
   return (
-    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-      <span style={{ fontSize: 13, color: "#d0d0d0", fontWeight: 600 }}>
-        {ex.name}
-        {showWarmup && ex.warmup?.length > 0 && <span style={{ color: WARMUP_COLOR, fontFamily: "monospace", fontSize: 9, marginLeft: 6 }}>+{ex.warmup.length} warmup</span>}
-      </span>
-      <span style={{ fontSize: 11, color: "#808080", fontFamily: "monospace", textAlign: "right" }}>
-        {varied
-          ? ex.plan.map((s) => `${s.weight}×${s.reps}`).join(" · ")
-          : `${ex.sets}×${ex.reps}${ex.weight > 0 ? ` @ ${ex.weight}lb` : ""}`}
-        {ex.increment > 0 && <span style={{ color: "#606060" }}> · +{ex.increment}</span>}
-      </span>
+    <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+        <span style={{ fontSize: 13, color: "#d0d0d0", fontWeight: 600 }}>
+          {ex.name}
+          {ex.warmup?.length > 0 && <span style={{ color: WARMUP_COLOR, fontFamily: "monospace", fontSize: 9, marginLeft: 6 }}>+{ex.warmup.length} wu</span>}
+          {ex.rpe && <span style={{ color: "#f7a07e", fontFamily: "monospace", fontSize: 9, marginLeft: 6 }}>{ex.rpe}</span>}
+          {ex.restLabel && <span style={{ color: "#7eb8f7", fontFamily: "monospace", fontSize: 9, marginLeft: 6 }}>⏱{ex.restLabel}</span>}
+        </span>
+        <span style={{ fontSize: 11, color: "#808080", fontFamily: "monospace", textAlign: "right" }}>
+          {varied
+            ? ex.plan.map((s) => `${s.weight}×${s.reps}`).join(" · ")
+            : `${ex.sets}×${ex.reps}${ex.weight > 0 ? ` @ ${ex.weight}lb` : ""}`}
+        </span>
+      </div>
+      {ex.notes && <div style={{ fontSize: 10, color: "#808080", fontFamily: "monospace", paddingLeft: 2 }}>{ex.notes}</div>}
     </div>
   );
 }
 
-// Import a workout or program built in another Claude chat. Provides a
-// one-click prompt (pre-filled with the user's lifts) to hand to Claude, then
-// parses the JSON it returns and previews it before loading.
+// Import a workout or program built in Gemini (or any AI chat). Provides a
+// one-click prompt pre-filled with equipment, PRs, and recent workouts, plus
+// one-tap clipboard paste and live preview before loading.
 function WorkoutImportModal({ state, onImportWorkout, onImportProgram, onClose }) {
   const [text, setText] = useState("");
   const [copied, setCopied] = useState(false);
+  const [pasteHint, setPasteHint] = useState("");
   const [showSpec, setShowSpec] = useState(false);
 
   const { result, error } = useMemo(() => {
     if (!text.trim()) return { result: null, error: "" };
-    try { return { result: parseWorkoutImport(text), error: "" }; }
+    try { return { result: parseWorkoutImport(text, { uid, defaultIncrementFor }), error: "" }; }
     catch (e) { return { result: null, error: e.message || "Could not parse." }; }
   }, [text]);
 
-  const prompt = useMemo(() => buildClaudePrompt(state), [state]);
+  const prompt = useMemo(
+    () => buildAiPrompt(state, { allExerciseNames, getExerciseStats, markWarmups, defaultEquipment: DEFAULT_EQUIPMENT }),
+    [state]
+  );
   const copyPrompt = async () => {
     try {
       await navigator.clipboard.writeText(prompt);
       setCopied(true); setTimeout(() => setCopied(false), 1800);
     } catch { setShowSpec(true); } // clipboard blocked — reveal it for manual copy
   };
-  const confirm = () => {
+  const pasteFromClipboard = async () => {
+    setPasteHint("");
+    try {
+      const clip = await navigator.clipboard.readText();
+      if (clip) setText(clip);
+      else setPasteHint("Clipboard is empty.");
+    } catch {
+      setPasteHint("Tap the box below and paste manually.");
+    }
+  };
+  const confirmImport = () => {
     if (!result) return;
     if (result.type === "program") onImportProgram(result); else onImportWorkout(result);
   };
 
   const box = { background: "#1c1c1c", border: "1px solid #383838", borderRadius: 8, padding: "10px 12px" };
-  const label = { fontSize: 10, color: "#808080", fontFamily: "monospace", letterSpacing: 1, marginBottom: 8 };
+  const label = { fontSize: 10, color: "#808080", fontFamily: "monospace", letterSpacing: 1 };
   const programExists = result?.type === "program" && !!state.programs?.[result.name];
 
   return (
     <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.97)", zIndex: 100, overflowY: "auto" }}>
       <div style={{ maxWidth: 600, margin: "0 auto", padding: "20px 16px 100px" }}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 16 }}>
-          <div style={{ fontSize: 20, fontWeight: 900, color: "#c8f542", letterSpacing: 2 }}>IMPORT WORKOUT</div>
-          <button onClick={onClose} style={{ background: "none", border: "none", color: "#909090", cursor: "pointer", fontSize: 24, padding: "4px 8px" }}>✕</button>
+          <div style={{ fontSize: 20, fontWeight: 900, color: "#c8f542", letterSpacing: 2 }}>IMPORT FROM AI</div>
+          <button onClick={onClose} aria-label="Close" style={{ background: "none", border: "none", color: "#909090", cursor: "pointer", fontSize: 24, padding: "4px 8px" }}>✕</button>
         </div>
 
         <div style={{ fontSize: 11, color: "#909090", fontFamily: "monospace", lineHeight: 1.6, marginBottom: 12 }}>
-          Have another Claude chat design a workout, then paste its JSON below. Copy the prompt to tell Claude exactly what to build — it already includes your exercises and recent weights.
+          Have Gemini (or any AI chat) design a workout or multi-day program, then paste its response below. The prompt already includes your plates, PRs, and recent sessions.
         </div>
 
         <button onClick={copyPrompt} style={{ width: "100%", padding: 12, background: copied ? "rgba(200,245,66,0.14)" : "#1e1e1e", border: `1px solid ${copied ? "#c8f542" : "#3c3c3c"}`, borderRadius: 8, color: "#c8f542", cursor: "pointer", fontFamily: "monospace", fontSize: 12, fontWeight: 700, letterSpacing: 1, marginBottom: 8 }}>
-          {copied ? "✓ COPIED — PASTE IT TO CLAUDE" : "⧉ COPY PROMPT FOR CLAUDE"}
+          {copied ? "✓ COPIED — PASTE IT INTO GEMINI / AI" : "⧉ COPY PROMPT FOR AI"}
         </button>
         <button onClick={() => setShowSpec((v) => !v)} style={{ background: "none", border: "none", color: "#707070", cursor: "pointer", fontFamily: "monospace", fontSize: 10, marginBottom: 14, padding: 0 }}>{showSpec ? "▲ hide prompt" : "▼ view / copy the prompt manually"}</button>
         {showSpec && (
           <textarea readOnly value={prompt} onFocus={(e) => e.target.select()} style={{ width: "100%", height: 180, background: "#080808", border: "1px solid #3c3c3c", borderRadius: 8, color: "#b0b0b0", fontFamily: "monospace", fontSize: 10, padding: 10, marginBottom: 14, outline: "none", resize: "vertical", boxSizing: "border-box" }} />
         )}
 
-        <div style={label}>PASTE WORKOUT JSON</div>
-        <textarea autoFocus value={text} onChange={(e) => setText(e.target.value)} placeholder={'{ "name": "Upper A", "exercises": [ { "name": "Bench Press", "sets": 3, "reps": 5, "weight": 135 } ] }'} style={{ width: "100%", height: 150, background: "#080808", border: `1px solid ${error ? "#e05252" : "#3c3c3c"}`, borderRadius: 8, color: "#e0e0e0", fontFamily: "monospace", fontSize: 12, padding: 10, outline: "none", resize: "vertical", boxSizing: "border-box" }} />
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+          <div style={label}>PASTE WORKOUT JSON</div>
+          <div style={{ display: "flex", gap: 6 }}>
+            {text && <button onClick={() => { setText(""); setPasteHint(""); }} style={{ background: "none", border: "1px solid #3c3c3c", borderRadius: 5, color: "#909090", cursor: "pointer", padding: "4px 8px", fontFamily: "monospace", fontSize: 10 }}>CLEAR</button>}
+            <button onClick={pasteFromClipboard} style={{ background: "#1e1e1e", border: "1px solid #3c3c3c", borderRadius: 5, color: "#c8f542", cursor: "pointer", padding: "4px 10px", fontFamily: "monospace", fontSize: 10, fontWeight: 700 }}>📋 PASTE</button>
+          </div>
+        </div>
+        {pasteHint && <div style={{ fontSize: 10, color: "#f7a07e", fontFamily: "monospace", marginBottom: 6 }}>{pasteHint}</div>}
+        <textarea autoFocus value={text} onChange={(e) => setText(e.target.value)} placeholder={'Paste Gemini\'s response (plain JSON or fenced ```json block)...'} style={{ width: "100%", height: 150, background: "#080808", border: `1px solid ${error ? "#e05252" : "#3c3c3c"}`, borderRadius: 8, color: "#e0e0e0", fontFamily: "monospace", fontSize: 12, padding: 10, outline: "none", resize: "vertical", boxSizing: "border-box" }} />
 
         {error && <div style={{ background: "rgba(224,82,82,0.1)", border: "1px solid #e05252", borderRadius: 8, padding: "10px 14px", color: "#e05252", fontFamily: "monospace", fontSize: 11, marginTop: 10 }}>{error}</div>}
 
         {result && <>
-          <div style={{ display: "flex", alignItems: "center", gap: 8, margin: "16px 0 10px" }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, margin: "16px 0 6px" }}>
             <span style={{ fontSize: 9, fontFamily: "monospace", color: "#0a0a0a", background: "#c8f542", borderRadius: 3, padding: "2px 7px", fontWeight: 700, letterSpacing: 1 }}>{result.type === "program" ? "PROGRAM" : "WORKOUT"}</span>
             <span style={{ fontSize: 15, fontWeight: 800, color: "#e8e8e8" }}>{result.name}</span>
           </div>
+          {result.notes && <div style={{ fontSize: 11, color: "#909090", fontFamily: "monospace", marginBottom: 10 }}>{result.notes}</div>}
 
           {result.type === "workout"
-            ? <div style={{ ...box, display: "flex", flexDirection: "column", gap: 6 }}>
-                {result.exercises.map((ex) => <ImportExRow key={ex.name} ex={ex} showWarmup />)}
+            ? <div style={{ ...box, display: "flex", flexDirection: "column", gap: 8 }}>
+                {result.exercises.map((ex) => <ImportExRow key={ex.name} ex={ex} />)}
               </div>
             : <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
                 {result.days.map((d) => (
                   <div key={d.id} style={box}>
-                    <div style={{ fontSize: 12, fontWeight: 800, color: "#c8f542", marginBottom: 6 }}>DAY {d.label}</div>
+                    <div style={{ fontSize: 12, fontWeight: 800, color: "#c8f542", marginBottom: d.notes ? 2 : 6 }}>{formatDayTitle(d.label)}</div>
+                    {d.notes && <div style={{ fontSize: 10, color: "#808080", fontFamily: "monospace", marginBottom: 6 }}>{d.notes}</div>}
                     <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>{d.exercises.map((ex) => <ImportExRow key={ex.name} ex={ex} />)}</div>
                   </div>
                 ))}
@@ -1705,10 +1662,12 @@ function WorkoutImportModal({ state, onImportWorkout, onImportProgram, onClose }
 
           {programExists && <div style={{ fontSize: 10, color: "#f7a07e", fontFamily: "monospace", marginTop: 10 }}>A program named "{result.name}" already exists — importing replaces it.</div>}
 
-          <button onClick={confirm} style={{ width: "100%", marginTop: 16, padding: 16, background: "#c8f542", border: "none", borderRadius: 8, color: "#0a0a0a", fontWeight: 900, fontSize: 14, letterSpacing: 2, cursor: "pointer" }}>
-            {result.type === "program" ? "ADD PROGRAM" : "LOAD WORKOUT →"}
+          <button onClick={confirmImport} style={{ width: "100%", marginTop: 16, padding: 16, background: "#c8f542", border: "none", borderRadius: 8, color: "#0a0a0a", fontWeight: 900, fontSize: 14, letterSpacing: 2, cursor: "pointer" }}>
+            {result.type === "program" ? "LOAD PROGRAM →" : "LOAD WORKOUT →"}
           </button>
-          {result.type === "workout" && <div style={{ textAlign: "center", marginTop: 6, color: "#707070", fontSize: 10, fontFamily: "monospace" }}>loads as a custom workout, ready to perform</div>}
+          <div style={{ textAlign: "center", marginTop: 6, color: "#707070", fontSize: 10, fontFamily: "monospace" }}>
+            {result.type === "program" ? "saves program and opens Day 1, ready to lift" : "loads as today's workout, ready to lift"}
+          </div>
         </>}
       </div>
     </div>
@@ -1888,7 +1847,7 @@ function SaveWorkoutModal({ session, exercises, programs, onSave, onClose }) {
 
   const inp = { background: "#080808", border: "1px solid #3c3c3c", borderRadius: 6, color: "#f0f0f0", fontFamily: "monospace", fontSize: 13, padding: "9px 12px", outline: "none", width: "100%" };
   const handleSave = () => {
-    const lab = (label.trim() || "A").slice(0, 3).toUpperCase();
+    const lab = (label.trim() || "A").slice(0, 24);
     if (mode === "new") {
       const nm = newName.trim();
       if (!nm) return alert("Enter a program name");
@@ -1932,7 +1891,7 @@ function SaveWorkoutModal({ session, exercises, programs, onSave, onClose }) {
 
         <div style={{ marginBottom: 16 }}>
           <div style={{ fontSize: 10, color: "#808080", fontFamily: "monospace", marginBottom: 6 }}>DAY LABEL</div>
-          <input value={label} onChange={(e) => setLabel(e.target.value)} style={{ ...inp, width: 80, textAlign: "center", fontSize: 16, color: "#c8f542", fontWeight: 900 }} />
+          <input value={label} onChange={(e) => setLabel(e.target.value)} placeholder="A, Upper 1..." style={{ ...inp, maxWidth: 200, fontSize: 15, color: "#c8f542", fontWeight: 900 }} />
         </div>
 
         <div style={{ fontSize: 10, color: "#808080", fontFamily: "monospace", letterSpacing: 1, marginBottom: 8 }}>THIS DAY ({exercises.length} exercise{exercises.length !== 1 ? "s" : ""})</div>
@@ -1940,7 +1899,7 @@ function SaveWorkoutModal({ session, exercises, programs, onSave, onClose }) {
           {exercises.map((ex) => (
             <div key={ex.name} style={{ display: "flex", justifyContent: "space-between", background: "#1c1c1c", border: "1px solid #383838", borderRadius: 6, padding: "8px 12px" }}>
               <span style={{ fontSize: 13, color: "#ddd", fontWeight: 600 }}>{ex.name}</span>
-              <span style={{ fontSize: 11, color: "#808080", fontFamily: "monospace" }}>{ex.sets}×{ex.reps} · +{ex.increment}lb</span>
+              <span style={{ fontSize: 11, color: "#808080", fontFamily: "monospace" }}>{ex.sets}×{ex.reps}</span>
             </div>
           ))}
         </div>
@@ -1951,10 +1910,111 @@ function SaveWorkoutModal({ session, exercises, programs, onSave, onClose }) {
   );
 }
 
+// Modal to edit a logged history session (title, notes, weights, reps, sets).
+function EditSessionModal({ session, onSave, onDelete, onClose }) {
+  const [title, setTitle] = useState(session.programName || "");
+  const [notes, setNotes] = useState(session.notes || "");
+  const [exercises, setExercises] = useState(() =>
+    (session.exercises || []).map((ex) => {
+      const sets = ex.setsData?.length
+        ? ex.setsData.map((s) => ({ ...s }))
+        : Array.from({ length: ex.sets || 1 }, () => ({ weight: ex.weight || 0, reps: ex.reps || 5, completed: true }));
+      return { ...ex, setsData: sets };
+    })
+  );
+
+  const updateSet = (ei, si, field, val) => setExercises((prev) => prev.map((ex, i) => i !== ei ? ex : {
+    ...ex,
+    setsData: ex.setsData.map((s, j) => j === si ? { ...s, [field]: val } : s),
+  }));
+  const addSet = (ei) => setExercises((prev) => prev.map((ex, i) => {
+    if (i !== ei) return ex;
+    const last = ex.setsData[ex.setsData.length - 1] || { weight: ex.weight || 0, reps: ex.reps || 5 };
+    return { ...ex, setsData: [...ex.setsData, { weight: last.weight, reps: last.reps, completed: true }] };
+  }));
+  const removeSet = (ei, si) => setExercises((prev) => prev.map((ex, i) => i !== ei ? ex : {
+    ...ex,
+    setsData: ex.setsData.filter((_, j) => j !== si),
+  }).filter((ex) => ex.setsData.length > 0));
+  const removeEx = (ei) => setExercises((prev) => prev.filter((_, i) => i !== ei));
+
+  const handleSave = () => {
+    if (!exercises.length) {
+      if (confirm("This session has no exercises left. Delete it?")) onDelete();
+      return;
+    }
+    const updatedEx = exercises.map((ex) => {
+      const wm = markWarmups(ex.setsData);
+      const work = ex.setsData.filter((_, i) => !wm[i]);
+      const ref = (work.length ? work : ex.setsData).reduce((a, b) => ((b.weight || 0) > (a.weight || 0) ? b : a));
+      return { ...ex, sets: work.length || ex.setsData.length, reps: ref.reps, weight: ref.weight };
+    });
+    onSave({
+      ...session,
+      programName: title.trim() || "Workout",
+      notes: notes.trim() || undefined,
+      exercises: updatedEx,
+    });
+  };
+
+  const inp = { background: "#080808", border: "1px solid #3c3c3c", borderRadius: 6, color: "#f0f0f0", fontFamily: "monospace", fontSize: 12, padding: "7px 10px", outline: "none", width: "100%" };
+  const numInp = { background: "#111", border: "1px solid #3c3c3c", borderRadius: 4, color: "#e0e0e0", textAlign: "center", fontSize: 13, fontWeight: 700, padding: "4px 0", fontFamily: "monospace", outline: "none" };
+  return (
+    <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.97)", zIndex: 115, overflowY: "auto" }}>
+      <div style={{ maxWidth: 560, margin: "0 auto", padding: "20px 16px 100px" }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 16 }}>
+          <div style={{ fontSize: 20, fontWeight: 900, color: "#c8f542", letterSpacing: 2 }}>EDIT SESSION</div>
+          <button onClick={onClose} aria-label="Close" style={{ background: "none", border: "none", color: "#909090", cursor: "pointer", fontSize: 24 }}>✕</button>
+        </div>
+
+        <div style={{ marginBottom: 12 }}>
+          <div style={{ fontSize: 10, color: "#808080", fontFamily: "monospace", marginBottom: 5 }}>WORKOUT NAME</div>
+          <input value={title} onChange={(e) => setTitle(e.target.value)} style={inp} />
+        </div>
+        <div style={{ marginBottom: 16 }}>
+          <div style={{ fontSize: 10, color: "#808080", fontFamily: "monospace", marginBottom: 5 }}>SESSION NOTES (included when copying for AI)</div>
+          <textarea value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="e.g. Felt strong, knees a bit tight, slept 6h..." style={{ ...inp, height: 64, resize: "vertical", boxSizing: "border-box" }} />
+        </div>
+
+        {exercises.map((ex, ei) => (
+          <div key={`${ex.name}-${ei}`} style={{ background: "#1c1c1c", border: "1px solid #383838", borderRadius: 8, padding: 12, marginBottom: 10 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+              <span style={{ fontSize: 14, fontWeight: 700, color: "#e0e0e0" }}>{ex.name}</span>
+              <button onClick={() => removeEx(ei)} style={{ background: "none", border: "1px solid #3c3c3c", borderRadius: 4, color: "#e05252", cursor: "pointer", padding: "2px 8px", fontFamily: "monospace", fontSize: 10 }}>REMOVE</button>
+            </div>
+            {ex.setsData.map((set, si) => (
+              <div key={si} style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 5 }}>
+                <span style={{ color: "#707070", fontFamily: "monospace", fontSize: 10, width: 16, textAlign: "center" }}>{si + 1}</span>
+                <NumberInput value={set.weight} onChange={(n) => updateSet(ei, si, "weight", n)} style={{ ...numInp, width: 60 }} />
+                <span style={{ color: "#707070", fontFamily: "monospace", fontSize: 10 }}>lb×</span>
+                <NumberInput integer value={set.reps} onChange={(n) => updateSet(ei, si, "reps", n)} style={{ ...numInp, width: 38 }} />
+                <button onClick={() => updateSet(ei, si, "warmup", !set.warmup)} style={{ marginLeft: "auto", background: set.warmup ? `${WARMUP_COLOR}22` : "none", border: `1px solid ${set.warmup ? WARMUP_COLOR : "#3c3c3c"}`, borderRadius: 4, color: set.warmup ? WARMUP_COLOR : "#707070", cursor: "pointer", padding: "3px 6px", fontFamily: "monospace", fontSize: 9 }}>
+                  {set.warmup ? "WARMUP" : "WORK"}
+                </button>
+                <button onClick={() => removeSet(ei, si)} aria-label="Remove set" style={{ width: 26, height: 26, borderRadius: 4, border: "1px solid #3c3c3c", background: "#1a1a1a", color: "#e05252", cursor: "pointer", fontSize: 12 }}>✕</button>
+              </div>
+            ))}
+            <button onClick={() => addSet(ei)} style={{ width: "100%", marginTop: 4, padding: "5px 0", background: "transparent", border: "1px dashed #3c3c3c", borderRadius: 5, color: "#808080", cursor: "pointer", fontFamily: "monospace", fontSize: 10 }}>+ ADD SET</button>
+          </div>
+        ))}
+
+        <button onClick={handleSave} style={{ width: "100%", marginTop: 10, padding: 15, background: "#c8f542", border: "none", borderRadius: 8, color: "#0a0a0a", fontWeight: 900, fontSize: 14, letterSpacing: 2, cursor: "pointer" }}>SAVE CHANGES</button>
+      </div>
+    </div>
+  );
+}
+
 // Celebratory overlay shown when a workout sets a new PR. Renders looping CSS
 // firework bursts behind a card listing each new record.
-function PrCelebration({ prs, onClose }) {
+function PrCelebration({ prs, session, onClose }) {
   const [bursts] = useState(makeFireworkBursts);
+  const [copied, setCopied] = useState(false);
+  const copySummary = async () => {
+    if (!session) return;
+    const text = buildSessionExport(session, { markWarmups, prs });
+    try { await navigator.clipboard.writeText(text); setCopied(true); setTimeout(() => setCopied(false), 1800); }
+    catch { window.prompt("Copy workout log for your AI:", text); }
+  };
 
   return (
     <div onClick={onClose} style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.9)", zIndex: 200, display: "flex", alignItems: "center", justifyContent: "center", overflow: "hidden" }}>
@@ -1988,6 +2048,11 @@ function PrCelebration({ prs, onClose }) {
           ))}
         </div>
 
+        {session && (
+          <button onClick={copySummary} style={{ width: "100%", marginBottom: 8, padding: 11, background: "#1e1e1e", border: "1px solid #c8f542", borderRadius: 10, color: "#c8f542", fontFamily: "monospace", fontWeight: 700, fontSize: 12, letterSpacing: 1, cursor: "pointer" }}>
+            {copied ? "✓ COPIED LOG FOR AI" : "⧉ COPY WORKOUT LOG FOR AI"}
+          </button>
+        )}
         <button onClick={onClose} style={{ width: "100%", padding: 14, background: "#c8f542", border: "none", borderRadius: 10, color: "#0a0a0a", fontWeight: 900, fontSize: 14, letterSpacing: 2, cursor: "pointer" }}>LET'S GO 💪</button>
       </div>
     </div>
@@ -2136,6 +2201,10 @@ export default function App() {
   const [showWorkoutImport, setShowWorkoutImport] = useState(false);
   const [prCelebration, setPrCelebration] = useState(null);
   const [saveSession, setSaveSession] = useState(null);
+  const [editingSession, setEditingSession] = useState(null);
+  const [justFinished, setJustFinished] = useState(null);
+  const [copiedJustFinished, setCopiedJustFinished] = useState(false);
+  const [copiedRecent, setCopiedRecent] = useState(false);
   const [historyMode, setHistoryMode] = useState("list");
   const [showAddExercise, setShowAddExercise] = useState(false);
   const [configExercise, setConfigExercise] = useState(null);
@@ -2155,34 +2224,49 @@ export default function App() {
     setView("history");
   };
 
-  // Load a workout built in another Claude chat as a fresh custom workout,
-  // ready to perform (per-set weights/reps come from the payload's plan).
+  // Load a single workout built in Gemini / AI as a fresh workout, keeping its
+  // title, notes, per-set plans, custom warmups, and cues.
   const importCustomWorkout = (result) => {
     if (workoutInProgress && !confirm("Discard your current in-progress workout and load this one?")) return;
-    const exercises = result.exercises.map((e) => ({ name: e.name, sets: e.sets, reps: e.reps, increment: e.increment, plan: e.plan }));
-    setState((s) => ({ ...s, customWorkout: { exercises }, weights: { ...s.weights, ...result.weights }, exerciseSettings: seedImportedIncrements(s, result.exercises) }));
+    const exercises = result.exercises.map(toStoredExercise);
+    setState((s) => ({
+      ...s,
+      customWorkout: { name: result.name, ...(result.notes ? { notes: result.notes } : {}), exercises },
+      weights: { ...s.weights, ...result.weights },
+      exerciseSettings: seedImportedIncrements(s, result.exercises),
+    }));
     resetActiveWorkout();
-    // Apply any custom warmups after the reset (which clears overrides).
-    const overrides = {};
-    result.exercises.forEach((e) => { if (e.warmup?.length) overrides[e.name] = e.warmup; });
-    if (Object.keys(overrides).length) setWarmupOverrides(overrides);
     setIsCustomMode(true);
     setShowWorkoutImport(false);
     setView("workout");
   };
-  // Save a program built in another Claude chat and make it active.
-  const importProgramFromClaude = (result) => {
+
+  // Save a multi-day program built in Gemini / AI, preserving each day's exact
+  // per-set plans, day-specific weights, custom warmups, and cues, and open
+  // Day 1 immediately.
+  const importAiProgram = (result) => {
+    if (workoutInProgress && !confirm("Discard your current in-progress workout and load this program?")) return;
     setState((s) => ({
       ...s,
-      programs: { ...s.programs, [result.name]: result.days.map((d) => ({ id: d.id, label: d.label, exercises: d.exercises.map((e) => ({ name: e.name, sets: e.sets, reps: e.reps, increment: e.increment })) })) },
+      programs: {
+        ...s.programs,
+        [result.name]: result.days.map((d) => ({
+          id: d.id,
+          label: d.label,
+          ...(d.notes ? { notes: d.notes } : {}),
+          exercises: d.exercises.map(toStoredExercise),
+        })),
+      },
       activeProgram: result.name,
       currentDayIndex: 0,
+      programMode: true,
       weights: { ...s.weights, ...result.weights },
       exerciseSettings: seedImportedIncrements(s, result.days.flatMap((d) => d.exercises)),
     }));
     resetActiveWorkout();
+    setIsCustomMode(false);
     setShowWorkoutImport(false);
-    setView("programs");
+    setView("workout");
   };
 
   const openSaveWorkout = (session) => setSaveSession({ session, exercises: sessionToProgramExercises(session, state) });
@@ -2194,6 +2278,19 @@ export default function App() {
     });
     setSaveSession(null);
     setView("programs");
+  };
+
+  const matchSession = (a, b) => (a.id && b.id ? a.id === b.id : a === b || (a.date === b.date && a.programName === b.programName));
+  const saveEditedSession = (updated) => {
+    setState((s) => ({ ...s, history: s.history.map((item) => (matchSession(item, editingSession) ? updated : item)) }));
+    setJustFinished((jf) => (jf && matchSession(jf.session, editingSession) ? { ...jf, session: updated } : jf));
+    setEditingSession(null);
+  };
+  const deleteSession = (target) => {
+    if (!confirm(`Delete "${target.programName}" from ${new Date(target.date).toLocaleDateString()}?`)) return;
+    setState((s) => ({ ...s, history: s.history.filter((item) => !matchSession(item, target)) }));
+    setJustFinished((jf) => (jf && matchSession(jf.session, target) ? null : jf));
+    setEditingSession((cur) => (cur && matchSession(cur, target) ? null : cur));
   };
 
   // Load a past session as a fresh custom workout (same exercises and weights),
@@ -2208,7 +2305,8 @@ export default function App() {
       const work = sets.filter((_, i) => !wm[i]);
       weightOverrides[ex.name] = work.length ? Math.max(...work.map((s) => s.weight || 0)) : (ex.weight ?? state.weights[ex.name] ?? 0);
     });
-    setState((s) => ({ ...s, customWorkout: { exercises }, weights: { ...s.weights, ...weightOverrides } }));
+    const title = session.programName && session.programName !== "Custom" ? session.programName : undefined;
+    setState((s) => ({ ...s, customWorkout: { ...(title ? { name: title } : {}), exercises }, weights: { ...s.weights, ...weightOverrides } }));
     resetActiveWorkout();
     setIsCustomMode(true);
     setView("workout");
@@ -2277,14 +2375,7 @@ export default function App() {
     try { localStorage.setItem(ACTIVE_KEY, JSON.stringify({ completedSets, warmupDone, warmupOverrides, lightDays, isCustomMode })); } catch { /* ignore */ }
   }, [completedSets, warmupDone, warmupOverrides, lightDays, isCustomMode]);
 
-  // Warn before closing/reloading the tab while a workout is in progress.
   const workoutInProgress = hasActiveProgress(completedSets, warmupDone);
-  useEffect(() => {
-    if (!workoutInProgress) return;
-    const handler = (e) => { e.preventDefault(); e.returnValue = "Are you sure you want to discard the completed sets?"; return e.returnValue; };
-    window.addEventListener("beforeunload", handler);
-    return () => window.removeEventListener("beforeunload", handler);
-  }, [workoutInProgress]);
 
   // Ongoing Android notification while a workout is in progress. The elapsed
   // time updates while the app is alive (browsers can't tick it in the
@@ -2310,17 +2401,18 @@ export default function App() {
     return () => { cancelled = true; clearInterval(id); };
   }, [workoutInProgress, workoutStart, notifPermission]);
 
-  // Back-button / swipe-back navigation. Each open overlay (and being off the
-  // home tab) is a "layer"; we mirror the layer count into browser history so
-  // Android back / swipe unwinds them instead of closing the app.
+  // Back-button / swipe-back / Escape navigation. Each open overlay (and being
+  // off the home tab) is a "layer"; we mirror the layer count into browser
+  // history so Android back / swipe unwinds them instead of closing the app.
   const navLayers = [
-    prCelebration, configExercise, saveSession, showAddExercise, showImport, showWorkoutImport, showBuilder, showPicker,
+    prCelebration, editingSession, configExercise, saveSession, showAddExercise, showImport, showWorkoutImport, showBuilder, showPicker,
     view === "exercises" && !!selectedExercise, view !== "workout",
   ];
   const navDepth = navLayers.filter(Boolean).length;
   const closeTopRef = useRef(null);
   closeTopRef.current = () => {
     if (prCelebration) return setPrCelebration(null);
+    if (editingSession) return setEditingSession(null);
     if (configExercise) return setConfigExercise(null);
     if (saveSession) return setSaveSession(null);
     if (showAddExercise) return setShowAddExercise(false);
@@ -2331,6 +2423,8 @@ export default function App() {
     if (view === "exercises" && selectedExercise) return setSelectedExercise(null);
     if (view !== "workout") return setView("workout");
   };
+  const hasModalRef = useRef(false);
+  hasModalRef.current = !!(prCelebration || editingSession || configExercise || saveSession || showAddExercise || showImport || showWorkoutImport || showBuilder || showPicker);
   const histDepthRef = useRef(0);
   const suppressPopRef = useRef(0);
   useEffect(() => {
@@ -2340,7 +2434,8 @@ export default function App() {
       histDepthRef.current = navDepth;
     } else if (navDepth < cur) {
       const n = cur - navDepth;
-      suppressPopRef.current += n;
+      // window.history.go(-n) dispatches a single popstate event regardless of n.
+      suppressPopRef.current += 1;
       histDepthRef.current = navDepth;
       window.history.go(-n);
     }
@@ -2350,8 +2445,12 @@ export default function App() {
       if (suppressPopRef.current > 0) { suppressPopRef.current -= 1; return; }
       if (histDepthRef.current > 0) { histDepthRef.current -= 1; closeTopRef.current?.(); }
     };
+    const onKey = (e) => {
+      if (e.key === "Escape" && hasModalRef.current) closeTopRef.current?.();
+    };
     window.addEventListener("popstate", onPop);
-    return () => window.removeEventListener("popstate", onPop);
+    window.addEventListener("keydown", onKey);
+    return () => { window.removeEventListener("popstate", onPop); window.removeEventListener("keydown", onKey); };
   }, []);
 
   // Reset all in-progress workout state (used when switching/finishing).
@@ -2378,6 +2477,12 @@ export default function App() {
     (state.history || []).forEach((s) => s.exercises.forEach((e) => { usage[e.name] = (usage[e.name] || 0) + 1; }));
     return [...exerciseList].sort((a, b) => (usage[b.name] || 0) - (usage[a.name] || 0) || a.name.localeCompare(b.name));
   }, [exerciseList, state.history]);
+  const exerciseStatsList = useMemo(() => (
+    allExerciseNames(state)
+      .map((exName) => ({ name: exName, st: getExerciseStats(state.history, exName) }))
+      .sort((a, b) => b.st.sessions.length - a.st.sessions.length || a.name.localeCompare(b.name))
+  ), [state]);
+
   const program = state.programs[state.activeProgram] || [];
   const day = program[state.currentDayIndex] || program[0];
   const programExercises = day?.exercises || NO_EXERCISES;
@@ -2386,6 +2491,19 @@ export default function App() {
   const inCustom = !state.programMode || isCustomMode;
   const activeExercises = inCustom ? (state.customWorkout?.exercises || NO_EXERCISES) : programExercises;
   const allDone = activeExercises.length > 0 && activeExercises.every((ex) => completedSets[ex.name]?.done);
+  const { completedCount, totalSetCount } = useMemo(() => {
+    let done = 0, total = 0;
+    activeExercises.forEach((ex) => {
+      const sets = completedSets[ex.name]?.sets;
+      if (sets?.length) {
+        total += sets.length;
+        done += sets.filter((s) => s.completed).length;
+      } else {
+        total += ex.sets || 0;
+      }
+    });
+    return { completedCount: done, totalSetCount: total };
+  }, [activeExercises, completedSets]);
 
   // ---- TV dashboard link: publish the live workout to a paired TV. --------
   const [tvCode, setTvCode] = useState(() => { try { return localStorage.getItem(TV_CODE_KEY) || null; } catch { return null; } });
@@ -2393,12 +2511,14 @@ export default function App() {
   const [tvPing, setTvPing] = useState(0);
   const pairTv = (code) => { try { localStorage.setItem(TV_CODE_KEY, code); } catch { /* ignore */ } setTvStatus({ at: null, error: null }); setTvCode(code); };
   const unpairTv = () => { try { localStorage.removeItem(TV_CODE_KEY); } catch { /* ignore */ } setTvCode(null); };
+  const customTitle = state.customWorkout?.name || "";
   const tvSnapshotJson = useMemo(() => {
     if (!tvCode) return null;
-    const title = inCustom ? "Custom Workout" : (state.activeProgram || "Workout");
-    const sub = inCustom ? null : (day ? `Day ${day.label}` : null);
-    return JSON.stringify(fitTvSnapshot(buildTvSnapshot({ state, exercises: activeExercises, completedSets, warmupDone, warmupOverrides, lightDays, inCustom, title, sub })));
-  }, [tvCode, state, activeExercises, completedSets, warmupDone, warmupOverrides, lightDays, inCustom, day]);
+    const title = inCustom ? (customTitle || "Custom Workout") : (state.activeProgram || "Workout");
+    const sub = inCustom ? null : (day ? formatDayTitle(day.label) : null);
+    const snapState = { equipment: state.equipment, weights: state.weights, exerciseSettings: state.exerciseSettings };
+    return JSON.stringify(fitTvSnapshot(buildTvSnapshot({ state: snapState, exercises: activeExercises, completedSets, warmupDone, warmupOverrides, lightDays, inCustom, title, sub })));
+  }, [tvCode, state.equipment, state.weights, state.exerciseSettings, state.activeProgram, customTitle, activeExercises, completedSets, warmupDone, warmupOverrides, lightDays, inCustom, day]);
   // Re-send occasionally and when the app comes back to the foreground, so a
   // TV that missed an update catches up (the relay keeps the latest message).
   useEffect(() => {
@@ -2425,33 +2545,81 @@ export default function App() {
     return () => { cancelled = true; clearTimeout(t); };
   }, [tvCode, tvSnapshotJson, tvPing]);
 
-  const updateWeight = (name, val) => setState((s) => ({ ...s, weights: { ...s.weights, [name]: Math.max(0, val) } }));
+  const updateWeight = (name, val) => {
+    const next = Math.max(0, val);
+    setState((s) => {
+      const base = { ...s, weights: { ...s.weights, [name]: next } };
+      if (inCustom) {
+        const exes = s.customWorkout?.exercises || [];
+        if (exes.some((e) => e.name === name && e.weight != null)) {
+          base.customWorkout = { ...s.customWorkout, exercises: exes.map((e) => e.name === name ? { ...e, weight: next } : e) };
+        }
+      } else if (s.activeProgram && s.programs[s.activeProgram]) {
+        const days = s.programs[s.activeProgram];
+        const di = days[s.currentDayIndex] ? s.currentDayIndex : 0;
+        if (days[di]?.exercises?.some((e) => e.name === name && e.weight != null)) {
+          base.programs = {
+            ...s.programs,
+            [s.activeProgram]: days.map((d, idx) => idx !== di ? d : { ...d, exercises: d.exercises.map((e) => e.name === name ? { ...e, weight: next } : e) }),
+          };
+        }
+      }
+      return base;
+    });
+  };
   const markComplete = useCallback((name, isDone, setsData) => setCompletedSets((p) => ({ ...p, [name]: { done: isDone, sets: setsData } })), []);
+
   const finishWorkout = () => {
     if (!inCustom && !day) return;
+    if (completedCount === 0) return;
+    if (!allDone && !confirm(`Finish with ${completedCount} of ${totalSetCount} sets completed?\n\nOnly completed sets will be logged.`)) return;
+
     const exes = inCustom ? (state.customWorkout?.exercises || []) : programExercises;
-    const session = {
-      date: Date.now(),
-      programName: inCustom ? "Custom" : state.activeProgram,
-      dayLabel: inCustom ? "Custom" : day.label,
-      exercises: exes.map((ex) => ({
+    const loggedExercises = exes.map((ex) => {
+      const doneSets = (completedSets[ex.name]?.sets || [])
+        .filter((s) => s.completed)
+        .map(({ weight, reps, completed, restSec }) => ({ weight, reps, completed, ...(restSec != null ? { restSec } : {}) }));
+      if (!doneSets.length) return null;
+      const topW = Math.max(0, ...doneSets.map((s) => s.weight || 0));
+      return {
         name: ex.name,
-        sets: ex.sets,
-        reps: ex.reps,
-        weight: state.weights[ex.name] ?? 0,
-        setsData: (completedSets[ex.name]?.sets || []).map(({ weight, reps, completed, restSec }) => ({ weight, reps, completed, ...(restSec != null ? { restSec } : {}) })),
-      })),
+        sets: doneSets.length,
+        reps: doneSets[0]?.reps ?? ex.reps,
+        weight: topW || (ex.weight ?? state.weights[ex.name] ?? 0),
+        ...(ex.rpe ? { rpe: ex.rpe } : {}),
+        ...(ex.notes ? { notes: ex.notes } : {}),
+        setsData: doneSets,
+      };
+    }).filter(Boolean);
+    if (!loggedExercises.length) return;
+
+    const sessionNotes = inCustom ? state.customWorkout?.notes : day?.notes;
+    const session = {
+      id: uid(),
+      date: Date.now(),
+      programName: inCustom ? (state.customWorkout?.name || "Custom") : state.activeProgram,
+      dayLabel: inCustom ? "" : day.label,
+      ...(sessionNotes ? { notes: sessionNotes } : {}),
+      exercises: loggedExercises,
     };
+
     const newWeights = { ...state.weights };
-    exes.forEach((ex) => { newWeights[ex.name] = (state.weights[ex.name] ?? 0) + getExerciseSettings(state, ex.name).increment; });
+    if (state.autoIncrement) {
+      exes.forEach((ex) => {
+        if (inCustom && lightDays[ex.name]) return;
+        const doneSets = (completedSets[ex.name]?.sets || []).filter((s) => s.completed);
+        if (!doneSets.length) return;
+        const baseW = ex.weight != null ? ex.weight : (state.weights[ex.name] ?? 0);
+        newWeights[ex.name] = baseW + getExerciseSettings(state, ex.name, ex.increment).increment;
+      });
+    }
 
     // Detect new PRs (heaviest single-rep set and heaviest 5-rep set) against
     // the history that existed before logging this session.
     const prs = [];
-    exes.forEach((ex) => {
-      const sets = completedSets[ex.name]?.sets || [];
+    loggedExercises.forEach((ex) => {
       let newSingle = 0, newFive = 0;
-      sets.forEach((s) => {
+      ex.setsData.forEach((s) => {
         const w = s.weight || 0, r = s.reps || 0;
         if (r >= 1 && w > newSingle) newSingle = w;
         if (r === 5 && w > newFive) newFive = w;
@@ -2471,22 +2639,25 @@ export default function App() {
     }));
     resetActiveWorkout();
     if (inCustom && state.programMode) setIsCustomMode(false);
+    setJustFinished({ session, prs });
+    setCopiedJustFinished(false);
     setView("history");
-    if (prs.length) setPrCelebration(prs);
+    if (prs.length) setPrCelebration({ prs, session });
   };
+
   const addConfiguredExercise = (exName, plan) => {
     const lib = exerciseList.find((e) => e.name === exName) || { defaultReps: 5, increment: 5 };
     const reps = plan[0]?.reps ?? lib.defaultReps ?? 5;
     const topWeight = Math.max(0, ...plan.map((p) => p.weight || 0));
     setState((s) => ({
       ...s,
-      customWorkout: { exercises: [...(s.customWorkout?.exercises || []), { name: exName, sets: plan.length, reps, increment: lib.increment, plan }] },
+      customWorkout: { ...s.customWorkout, exercises: [...(s.customWorkout?.exercises || []), { name: exName, sets: plan.length, reps, increment: lib.increment, plan }] },
       weights: { ...s.weights, [exName]: topWeight },
     }));
     setConfigExercise(null);
   };
   const removeCustomExercise = (exName) => {
-    setState((s) => ({ ...s, customWorkout: { exercises: (s.customWorkout?.exercises || []).filter((e) => e.name !== exName) } }));
+    setState((s) => ({ ...s, customWorkout: { ...s.customWorkout, exercises: (s.customWorkout?.exercises || []).filter((e) => e.name !== exName) } }));
     setCompletedSets((p) => { const next = { ...p }; delete next[exName]; return next; });
   };
   const moveCustomExercise = (exName, dir) => {
@@ -2496,14 +2667,35 @@ export default function App() {
       const next = idx + dir;
       if (next < 0 || next >= exes.length) return s;
       [exes[idx], exes[next]] = [exes[next], exes[idx]];
-      return { ...s, customWorkout: { exercises: exes } };
+      return { ...s, customWorkout: { ...s.customWorkout, exercises: exes } };
     });
   };
-  const saveProgram = (name, days) => { setState((s) => ({ ...s, programs: { ...s.programs, [name]: days }, activeProgram: name, currentDayIndex: 0 })); setShowBuilder(false); setEditingProgram(null); resetActiveWorkout(); };
+  const saveProgram = (name, days, oldName) => {
+    setState((s) => {
+      const nextPrograms = { ...s.programs };
+      if (oldName && oldName !== name) delete nextPrograms[oldName];
+      nextPrograms[name] = days;
+      return { ...s, programs: nextPrograms, activeProgram: name, currentDayIndex: 0 };
+    });
+    setShowBuilder(false); setEditingProgram(null); resetActiveWorkout();
+  };
   const deleteProgram = (pname) => { if (!confirm(`Delete "${pname}"?`)) return; setState((s) => { const { [pname]: _, ...rest } = s.programs; return { ...s, programs: rest, activeProgram: Object.keys(rest)[0] || null, currentDayIndex: 0 }; }); };
-  const selectProgram = (pname) => { setState((s) => ({ ...s, activeProgram: pname, currentDayIndex: 0 })); resetActiveWorkout(); setShowPicker(false); };
+  const selectProgram = (pname) => { setState((s) => ({ ...s, activeProgram: pname, currentDayIndex: 0, programMode: true })); setIsCustomMode(false); resetActiveWorkout(); setShowPicker(false); };
   const updateEquipment = (eq) => setState((s) => ({ ...s, equipment: eq }));
   const setProgramMode = (on) => { setState((s) => ({ ...s, programMode: on })); if (!on) setIsCustomMode(true); };
+  const setAutoIncrement = (on) => setState((s) => ({ ...s, autoIncrement: on }));
+  const copyRecentForAi = async () => {
+    const text = buildRecentExport(state.history, { markWarmups, count: 5 });
+    if (!text) return;
+    try { await navigator.clipboard.writeText(text); setCopiedRecent(true); setTimeout(() => setCopiedRecent(false), 1800); }
+    catch { window.prompt("Copy recent workouts for your AI:", text); }
+  };
+  const copyJustFinishedForAi = async () => {
+    if (!justFinished) return;
+    const text = buildSessionExport(justFinished.session, { markWarmups, prs: justFinished.prs });
+    try { await navigator.clipboard.writeText(text); setCopiedJustFinished(true); setTimeout(() => setCopiedJustFinished(false), 1800); }
+    catch { window.prompt("Copy workout log for your AI:", text); }
+  };
   const nav = (label, active, onClick) => <button onClick={onClick} style={{ padding: "7px 13px", borderRadius: 6, border: "none", background: active ? "#c8f542" : "#1d1d1d", color: active ? "#0a0a0a" : "#909090", fontFamily: "monospace", fontSize: 11, fontWeight: 700, cursor: "pointer", textTransform: "uppercase", letterSpacing: 1 }}>{label}</button>;
 
   return (
@@ -2511,7 +2703,7 @@ export default function App() {
       <div className="app-header">
         <div>
           <div style={{ fontSize: 18, fontWeight: 900, letterSpacing: 3, color: "#c8f542" }}>STRENGTH TRACKER</div>
-          <div style={{ fontSize: 9, color: "#707070", fontFamily: "monospace", letterSpacing: 2 }}>LINEAR PROGRESSION</div>
+          <div style={{ fontSize: 9, color: "#707070", fontFamily: "monospace", letterSpacing: 2 }}>WORKOUT LOG &amp; AI IMPORT</div>
         </div>
         <div className="app-nav">
           {nav("Workout", view === "workout", () => setView("workout"))}
@@ -2528,13 +2720,18 @@ export default function App() {
         {view === "workout" && <>
           {inCustom ? (
             <div style={{ background: "#181818", border: "1px solid #383838", borderRadius: 10, padding: "12px 16px", marginBottom: 14 }}>
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
-                <div style={{ fontSize: 13, fontWeight: 800, letterSpacing: 2, color: "#c8f542" }}>WORKOUT</div>
-                <div style={{ display: "flex", gap: 6 }}>
-                  <button onClick={() => setShowWorkoutImport(true)} title="Import a workout built in another Claude chat" style={{ background: "none", border: "1px solid #383838", borderRadius: 5, color: "#c8f542", cursor: "pointer", padding: "5px 10px", fontFamily: "monospace", fontSize: 10, fontWeight: 700, letterSpacing: 1 }}>↓ IMPORT</button>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: state.customWorkout?.notes ? 4 : 10, gap: 8 }}>
+                <div style={{ fontSize: 13, fontWeight: 800, letterSpacing: 1.5, color: "#c8f542", minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                  {(state.customWorkout?.name || "WORKOUT").toUpperCase()}
+                </div>
+                <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
+                  <button onClick={() => setShowWorkoutImport(true)} title="Import a workout or program from Gemini / AI" style={{ background: "none", border: "1px solid #383838", borderRadius: 5, color: "#c8f542", cursor: "pointer", padding: "5px 10px", fontFamily: "monospace", fontSize: 10, fontWeight: 700, letterSpacing: 1 }}>↓ AI IMPORT</button>
                   {state.programMode && <button onClick={() => { setIsCustomMode(false); resetActiveWorkout(); }} style={{ background: "none", border: "1px solid #383838", borderRadius: 5, color: "#909090", cursor: "pointer", padding: "5px 10px", fontFamily: "monospace", fontSize: 10 }}>← PROGRAM</button>}
                 </div>
               </div>
+              {state.customWorkout?.notes && (
+                <div style={{ fontSize: 11, color: "#909090", fontFamily: "monospace", marginBottom: 10, lineHeight: 1.5 }}>{state.customWorkout.notes}</div>
+              )}
               {(state.customWorkout?.exercises || []).map((ex, idx) => {
                 const lib = exerciseList.find((e) => e.name === ex.name);
                 const c = (lib && CATEGORY_COLORS[lib.category]) || "#9a9a9a";
@@ -2543,9 +2740,9 @@ export default function App() {
                   <div key={ex.name} style={{ display: "flex", alignItems: "center", gap: 6, background: "#1a1a1a", border: "1px solid #383838", borderLeft: `3px solid ${c}`, borderRadius: 6, padding: "8px 10px", marginBottom: 5 }}>
                     <span style={{ flex: 1, fontSize: 13, color: "#d0d0d0", fontWeight: 600 }}>{ex.name}</span>
                     <span style={{ fontSize: 10, color: "#808080", fontFamily: "monospace" }}>{ex.sets}×{ex.reps}</span>
-                    <button onClick={() => moveCustomExercise(ex.name, -1)} disabled={idx === 0} style={{ width: 28, height: 28, borderRadius: 4, border: "1px solid #3c3c3c", background: "#1e1e1e", color: idx === 0 ? "#4a4a4a" : "#aaa", cursor: idx === 0 ? "default" : "pointer", fontSize: 13 }}>↑</button>
-                    <button onClick={() => moveCustomExercise(ex.name, 1)} disabled={last} style={{ width: 28, height: 28, borderRadius: 4, border: "1px solid #3c3c3c", background: "#1e1e1e", color: last ? "#4a4a4a" : "#aaa", cursor: last ? "default" : "pointer", fontSize: 13 }}>↓</button>
-                    <button onClick={() => removeCustomExercise(ex.name)} style={{ width: 28, height: 28, borderRadius: 4, border: "1px solid #3c3c3c", background: "#1e1e1e", color: "#e05252", cursor: "pointer", fontSize: 13 }}>✕</button>
+                    <button onClick={() => moveCustomExercise(ex.name, -1)} disabled={idx === 0} aria-label="Move up" style={{ width: 28, height: 28, borderRadius: 4, border: "1px solid #3c3c3c", background: "#1e1e1e", color: idx === 0 ? "#4a4a4a" : "#aaa", cursor: idx === 0 ? "default" : "pointer", fontSize: 13 }}>↑</button>
+                    <button onClick={() => moveCustomExercise(ex.name, 1)} disabled={last} aria-label="Move down" style={{ width: 28, height: 28, borderRadius: 4, border: "1px solid #3c3c3c", background: "#1e1e1e", color: last ? "#4a4a4a" : "#aaa", cursor: last ? "default" : "pointer", fontSize: 13 }}>↓</button>
+                    <button onClick={() => removeCustomExercise(ex.name)} aria-label={`Remove ${ex.name}`} style={{ width: 28, height: 28, borderRadius: 4, border: "1px solid #3c3c3c", background: "#1e1e1e", color: "#e05252", cursor: "pointer", fontSize: 13 }}>✕</button>
                   </div>
                 );
               })}
@@ -2553,40 +2750,94 @@ export default function App() {
             </div>
           ) : (
             <div style={{ background: "#181818", border: "1px solid #383838", borderRadius: 10, padding: "12px 16px", marginBottom: 14 }}>
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                <div>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                <div style={{ minWidth: 0 }}>
                   <div style={{ fontSize: 9, color: "#707070", fontFamily: "monospace", letterSpacing: 1, marginBottom: 2 }}>ACTIVE PROGRAM</div>
-                  <div style={{ fontSize: 17, fontWeight: 800, color: "#e0e0e0" }}>{state.activeProgram || "—"}</div>
+                  <div style={{ fontSize: 17, fontWeight: 800, color: "#e0e0e0", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{state.activeProgram || "—"}</div>
                 </div>
-                <div style={{ display: "flex", gap: 6 }}>
-                  <button onClick={() => { setIsCustomMode(true); resetActiveWorkout(); }} style={{ background: "none", border: "1px solid #383838", borderRadius: 5, color: "#909090", cursor: "pointer", padding: "6px 12px", fontFamily: "monospace", fontSize: 10 }}>CUSTOM</button>
-                  <button onClick={() => setShowPicker(true)} style={{ background: "none", border: "1px solid #383838", borderRadius: 5, color: "#909090", cursor: "pointer", padding: "6px 12px", fontFamily: "monospace", fontSize: 10 }}>SWITCH</button>
+                <div style={{ display: "flex", gap: 5, flexShrink: 0 }}>
+                  <button onClick={() => setShowWorkoutImport(true)} title="Import a workout or program from Gemini / AI" style={{ background: "none", border: "1px solid #383838", borderRadius: 5, color: "#c8f542", cursor: "pointer", padding: "6px 10px", fontFamily: "monospace", fontSize: 10, fontWeight: 700 }}>↓ AI</button>
+                  <button onClick={() => { setIsCustomMode(true); resetActiveWorkout(); }} style={{ background: "none", border: "1px solid #383838", borderRadius: 5, color: "#909090", cursor: "pointer", padding: "6px 10px", fontFamily: "monospace", fontSize: 10 }}>CUSTOM</button>
+                  <button onClick={() => setShowPicker(true)} style={{ background: "none", border: "1px solid #383838", borderRadius: 5, color: "#909090", cursor: "pointer", padding: "6px 10px", fontFamily: "monospace", fontSize: 10 }}>SWITCH</button>
                 </div>
               </div>
               {program.length > 1 && (
-                <div style={{ display: "flex", gap: 5, marginTop: 10 }}>
+                <div style={{ display: "flex", flexWrap: "wrap", gap: 5, marginTop: 10 }}>
                   {program.map((d, i) => (
-                    <button key={d.id} onClick={() => { setState((s) => ({ ...s, currentDayIndex: i })); resetActiveWorkout(); }} style={{ padding: "5px 16px", borderRadius: 5, border: "none", background: state.currentDayIndex === i ? "#c8f542" : "#181818", color: state.currentDayIndex === i ? "#0a0a0a" : "#808080", fontWeight: 700, fontSize: 13, cursor: "pointer" }}>DAY {d.label}</button>
+                    <button key={d.id} onClick={() => { setState((s) => ({ ...s, currentDayIndex: i })); resetActiveWorkout(); }} style={{ padding: "5px 12px", borderRadius: 5, border: `1px solid ${state.currentDayIndex === i ? "#c8f542" : "#2c2c2c"}`, background: state.currentDayIndex === i ? "#c8f542" : "#141414", color: state.currentDayIndex === i ? "#0a0a0a" : "#909090", fontWeight: 700, fontSize: 12, cursor: "pointer" }}>{formatDayTitle(d.label)}</button>
                   ))}
                 </div>
+              )}
+              {day?.notes && (
+                <div style={{ fontSize: 11, color: "#909090", fontFamily: "monospace", marginTop: 10, lineHeight: 1.5 }}>{day.notes}</div>
               )}
             </div>
           )}
           {activeExercises.length === 0
-            ? <div style={{ textAlign: "center", color: "#707070", padding: "60px 0", fontFamily: "monospace", fontSize: 12 }}>{inCustom ? "ADD EXERCISES ABOVE TO BEGIN" : "NO EXERCISES — GO TO PROGRAMS TAB"}</div>
-            : <div style={{ display: "flex", flexDirection: "column", gap: 10 }} key={sessionKey}>
-                {activeExercises.map((ex) => <ExerciseCard key={ex.name} exercise={ex} weight={state.weights[ex.name] ?? 0} onWeightChange={(val) => updateWeight(ex.name, val)} onComplete={markComplete} equipment={state.equipment} settings={getExerciseSettings(state, ex.name)} onOpenDetail={openExerciseDetail} allowLightDay={inCustom} lightDay={!!lightDays[ex.name]} onLightDayToggle={toggleLightDay} initialSets={completedSets[ex.name]?.sets || ex.plan} warmupDone={warmupDone[ex.name]} onWarmupDone={setWarmup} warmupOverride={warmupOverrides[ex.name]} onWarmupOverride={setWarmupOverride} />)}
+            ? <div style={{ textAlign: "center", color: "#707070", padding: "60px 0", fontFamily: "monospace", fontSize: 12 }}>{inCustom ? "IMPORT FROM AI OR ADD EXERCISES ABOVE" : "NO EXERCISES — GO TO PROGRAMS TAB"}</div>
+            : <div style={{ display: "flex", flexDirection: "column", gap: 10 }} key={`${sessionKey}-${inCustom ? "custom" : `${state.activeProgram}-${day?.id}`}`}>
+                {activeExercises.map((ex) => (
+                  <ExerciseCard
+                    key={ex.name}
+                    exercise={ex}
+                    weight={ex.weight != null ? ex.weight : (state.weights[ex.name] ?? 0)}
+                    onWeightChange={(val) => updateWeight(ex.name, val)}
+                    onComplete={markComplete}
+                    equipment={state.equipment}
+                    settings={getExerciseSettings(state, ex.name, ex.increment)}
+                    exerciseList={exerciseList}
+                    autoIncrement={state.autoIncrement}
+                    onOpenDetail={openExerciseDetail}
+                    allowLightDay={inCustom}
+                    lightDay={!!lightDays[ex.name]}
+                    onLightDayToggle={toggleLightDay}
+                    initialSets={completedSets[ex.name]?.sets || ex.plan}
+                    warmupDone={warmupDone[ex.name]}
+                    onWarmupDone={setWarmup}
+                    warmupOverride={warmupOverrides[ex.name]}
+                    onWarmupOverride={setWarmupOverride}
+                  />
+                ))}
               </div>
           }
-          <button onClick={finishWorkout} disabled={!allDone} style={{ width: "100%", marginTop: 16, padding: 15, background: allDone ? "#c8f542" : "#161616", color: allDone ? "#0a0a0a" : "#777", border: `1px solid ${allDone ? "#c8f542" : "#181818"}`, borderRadius: 10, fontWeight: 900, fontSize: 14, letterSpacing: 2, cursor: allDone ? "pointer" : "not-allowed", transition: "all 0.2s" }}>{allDone ? "✓ FINISH & LOG WORKOUT" : "COMPLETE ALL SETS TO FINISH"}</button>
-          {allDone && <div style={{ textAlign: "center", marginTop: 6, color: "#707070", fontSize: 10, fontFamily: "monospace" }}>weights auto-increment on save</div>}
+          <button
+            onClick={finishWorkout}
+            disabled={completedCount === 0}
+            style={{
+              width: "100%", marginTop: 16, padding: 15,
+              background: allDone ? "#c8f542" : completedCount > 0 ? "#1c1c1c" : "#161616",
+              color: allDone ? "#0a0a0a" : completedCount > 0 ? "#c8f542" : "#777",
+              border: `1px solid ${allDone || completedCount > 0 ? "#c8f542" : "#181818"}`,
+              borderRadius: 10, fontWeight: 900, fontSize: 14, letterSpacing: 2,
+              cursor: completedCount > 0 ? "pointer" : "not-allowed", transition: "all 0.2s",
+            }}
+          >
+            {allDone ? "✓ FINISH & LOG WORKOUT" : completedCount > 0 ? `FINISH WORKOUT (${completedCount}/${totalSetCount} SETS)` : "COMPLETE A SET TO FINISH"}
+          </button>
+          {completedCount > 0 && state.autoIncrement && <div style={{ textAlign: "center", marginTop: 6, color: "#707070", fontSize: 10, fontFamily: "monospace" }}>weights auto-increment on save</div>}
         </>}
 
         {view === "history" && <>
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10, gap: 6 }}>
             <div style={{ fontSize: 22, fontWeight: 900, letterSpacing: 2 }}>HISTORY</div>
-            <button onClick={() => setShowImport(true)} style={{ padding: "8px 14px", background: "#1e1e1e", border: "1px solid #3c3c3c", borderRadius: 6, color: "#c8f542", fontFamily: "monospace", fontSize: 11, fontWeight: 700, cursor: "pointer", letterSpacing: 1 }}>↓ IMPORT</button>
+            <div style={{ display: "flex", gap: 6 }}>
+              {state.history.length > 0 && (
+                <button onClick={copyRecentForAi} title="Copy your last 5 workouts to paste into Gemini / AI" style={{ padding: "8px 11px", background: copiedRecent ? "#c8f542" : "#1e1e1e", border: `1px solid ${copiedRecent ? "#c8f542" : "#3c3c3c"}`, borderRadius: 6, color: copiedRecent ? "#0a0a0a" : "#c8f542", fontFamily: "monospace", fontSize: 10, fontWeight: 700, cursor: "pointer", letterSpacing: 0.5 }}>{copiedRecent ? "✓ COPIED" : "⧉ AI SUMMARY"}</button>
+              )}
+              <button onClick={() => setShowImport(true)} style={{ padding: "8px 12px", background: "#1e1e1e", border: "1px solid #3c3c3c", borderRadius: 6, color: "#c8f542", fontFamily: "monospace", fontSize: 10, fontWeight: 700, cursor: "pointer", letterSpacing: 1 }}>↓ CSV</button>
+            </div>
           </div>
+          {justFinished && (
+            <div style={bannerStyle("#c8f542")}>
+              <div style={{ fontWeight: 700, color: "#c8f542" }}>✓ Workout logged: {justFinished.session.programName}</div>
+              <div style={{ color: "#9a9a9a", marginTop: 2 }}>Send it back to Gemini to track progress or generate your next session.</div>
+              <div>
+                <button onClick={copyJustFinishedForAi} style={smallBtn(true)}>{copiedJustFinished ? "✓ COPIED LOG" : "⧉ COPY LOG FOR AI"}</button>
+                <button onClick={() => setEditingSession(justFinished.session)} style={smallBtn(false)}>✎ ADD NOTES</button>
+                <button onClick={() => setJustFinished(null)} style={{ ...smallBtn(false), color: "#808080" }}>DISMISS</button>
+              </div>
+            </div>
+          )}
           <div style={{ display: "flex", gap: 6, marginBottom: 12 }}>
             {[["list", "LIST"], ["calendar", "CALENDAR"]].map(([mode, label]) => (
               <button key={mode} onClick={() => setHistoryMode(mode)} style={{ flex: 1, padding: "7px 8px", borderRadius: 6, border: `1px solid ${historyMode === mode ? "#c8f542" : "#3c3c3c"}`, background: historyMode === mode ? "rgba(200,245,66,0.1)" : "#1d1d1d", color: historyMode === mode ? "#c8f542" : "#909090", fontFamily: "monospace", fontSize: 11, fontWeight: 700, cursor: "pointer", letterSpacing: 1 }}>{label}</button>
@@ -2594,23 +2845,20 @@ export default function App() {
           </div>
           <div style={{ fontSize: 9, color: "#707070", fontFamily: "monospace", marginBottom: 14 }}><span style={{ color: PR_COLOR }}>★ gold</span> = a PR when set · <span style={{ color: CUR_PR_COLOR }}>🏆 orange</span> = current record for that lift</div>
           {historyMode === "calendar"
-            ? <CalendarView history={state.history} onSaveAsProgram={openSaveWorkout} onRepeat={repeatWorkout} />
-            : <HistoryView history={state.history} onSaveAsProgram={openSaveWorkout} onRepeat={repeatWorkout} />}
+            ? <CalendarView history={state.history} onSaveAsProgram={openSaveWorkout} onRepeat={repeatWorkout} onEdit={setEditingSession} onDelete={deleteSession} />
+            : <HistoryView history={state.history} onSaveAsProgram={openSaveWorkout} onRepeat={repeatWorkout} onEdit={setEditingSession} onDelete={deleteSession} />}
         </>}
 
         {view === "exercises" && (
           selectedExercise
-            ? <ExerciseDetailView name={selectedExercise} history={state.history} settings={getExerciseSettings(state, selectedExercise)} onUpdateSettings={updateExerciseSettings} onBack={() => setSelectedExercise(null)} />
+            ? <ExerciseDetailView name={selectedExercise} history={state.history} settings={getExerciseSettings(state, selectedExercise)} exerciseList={exerciseList} onUpdateSettings={updateExerciseSettings} onBack={() => setSelectedExercise(null)} />
             : <>
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
                   <div style={{ fontSize: 22, fontWeight: 900, letterSpacing: 2 }}>EXERCISES</div>
                   <button onClick={() => setShowAddExercise(true)} style={{ padding: "8px 14px", background: "#c8f542", border: "none", borderRadius: 6, color: "#0a0a0a", fontWeight: 900, fontSize: 12, cursor: "pointer", letterSpacing: 1 }}>+ ADD</button>
                 </div>
                 <div style={{ fontSize: 11, color: "#707070", fontFamily: "monospace", marginBottom: 16 }}>tap an exercise for history, PRs & settings</div>
-                {allExerciseNames(state)
-                  .map((exName) => ({ name: exName, st: getExerciseStats(state.history, exName) }))
-                  .sort((a, b) => b.st.sessions.length - a.st.sessions.length || a.name.localeCompare(b.name))
-                  .map(({ name: exName, st }) => {
+                {exerciseStatsList.map(({ name: exName, st }) => {
                   const lib = exerciseList.find((e) => e.name === exName);
                   const c = (lib && CATEGORY_COLORS[lib.category]) || "#888";
                   return (
@@ -2626,10 +2874,10 @@ export default function App() {
               </>
         )}
 
-        {view === "records" && <RecordsView history={state.history} />}
+        {view === "records" && <RecordsView history={state.history} exerciseList={exerciseList} />}
 
         {view === "equipment" && <>
-          <EquipmentView equipment={state.equipment} onUpdate={updateEquipment} notifPermission={notifPermission} onEnableNotifications={enableNotifications} programMode={state.programMode} onToggleProgramMode={setProgramMode} />
+          <EquipmentView equipment={state.equipment} onUpdate={updateEquipment} notifPermission={notifPermission} onEnableNotifications={enableNotifications} programMode={state.programMode} onToggleProgramMode={setProgramMode} autoIncrement={state.autoIncrement} onToggleAutoIncrement={setAutoIncrement} />
           <TvLinkSection code={tvCode} status={tvStatus} onPair={pairTv} onUnpair={unpairTv} />
           <DataSection state={state} persisted={persisted} onRestore={restoreState} lastExport={lastExport} onExported={setLastExport} />
         </>}
@@ -2638,7 +2886,7 @@ export default function App() {
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 16 }}>
             <div style={{ fontSize: 22, fontWeight: 900, letterSpacing: 2 }}>MY PROGRAMS</div>
             <div style={{ display: "flex", gap: 6 }}>
-              <button onClick={() => setShowWorkoutImport(true)} title="Import a program built in another Claude chat" style={{ padding: "8px 14px", background: "#1e1e1e", border: "1px solid #3c3c3c", borderRadius: 6, color: "#c8f542", fontFamily: "monospace", fontSize: 11, fontWeight: 700, cursor: "pointer", letterSpacing: 1 }}>↓ IMPORT</button>
+              <button onClick={() => setShowWorkoutImport(true)} title="Import a program from Gemini / AI" style={{ padding: "8px 14px", background: "#1e1e1e", border: "1px solid #3c3c3c", borderRadius: 6, color: "#c8f542", fontFamily: "monospace", fontSize: 11, fontWeight: 700, cursor: "pointer", letterSpacing: 1 }}>↓ AI IMPORT</button>
               <button onClick={() => { setEditingProgram(null); setShowBuilder(true); }} style={{ padding: "8px 16px", background: "#c8f542", border: "none", borderRadius: 6, color: "#0a0a0a", fontWeight: 900, fontSize: 13, cursor: "pointer" }}>+ NEW</button>
             </div>
           </div>
@@ -2652,7 +2900,7 @@ export default function App() {
                   <div style={{ fontSize: 10, color: "#707070", fontFamily: "monospace" }}>{days.length} day{days.length !== 1 ? "s" : ""}</div>
                 </div>
                 <div style={{ display: "flex", gap: 5 }}>
-                  {pname !== state.activeProgram && <button onClick={() => selectProgram(pname)} style={{ padding: "5px 10px", background: "#1e1e1e", border: "1px solid #3c3c3c", borderRadius: 5, color: "#aaa", cursor: "pointer", fontFamily: "monospace", fontSize: 10 }}>USE</button>}
+                  {(pname !== state.activeProgram || !state.programMode || isCustomMode) && <button onClick={() => { selectProgram(pname); setView("workout"); }} style={{ padding: "5px 10px", background: "#1e1e1e", border: "1px solid #3c3c3c", borderRadius: 5, color: "#c8f542", cursor: "pointer", fontFamily: "monospace", fontSize: 10 }}>USE</button>}
                   <button onClick={() => { setEditingProgram(pname); setShowBuilder(true); }} style={{ padding: "5px 10px", background: "#1e1e1e", border: "1px solid #3c3c3c", borderRadius: 5, color: "#aaa", cursor: "pointer", fontFamily: "monospace", fontSize: 10 }}>EDIT</button>
                   {Object.keys(state.programs).length > 1 && <button onClick={() => deleteProgram(pname)} style={{ padding: "5px 10px", background: "#1e1e1e", border: "1px solid #3c3c3c", borderRadius: 5, color: "#e05252", cursor: "pointer", fontFamily: "monospace", fontSize: 10 }}>DEL</button>}
                 </div>
@@ -2660,8 +2908,8 @@ export default function App() {
               <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
                 {days.map((d) => (
                   <div key={d.id} style={{ background: "#1a1a1a", border: "1px solid #383838", borderRadius: 6, padding: "8px 12px", minWidth: 90 }}>
-                    <div style={{ fontSize: 12, fontWeight: 800, color: "#c8f542", marginBottom: 4 }}>DAY {d.label}</div>
-                    {d.exercises.map((ex) => { const lib = EXERCISE_LIBRARY.find((e) => e.name === ex.name); const c = lib ? CATEGORY_COLORS[lib.category] : "#666"; return <div key={ex.name} style={{ fontSize: 10, color: c, fontFamily: "monospace", marginBottom: 1 }}>{ex.name} {ex.sets}×{ex.reps}</div>; })}
+                    <div style={{ fontSize: 12, fontWeight: 800, color: "#c8f542", marginBottom: 4 }}>{formatDayTitle(d.label)}</div>
+                    {d.exercises.map((ex) => { const lib = exerciseList.find((e) => e.name === ex.name); const c = (lib && CATEGORY_COLORS[lib.category]) || "#9a9a9a"; return <div key={ex.name} style={{ fontSize: 10, color: c, fontFamily: "monospace", marginBottom: 1 }}>{ex.name} {ex.sets}×{ex.reps}{ex.weight > 0 ? ` @ ${ex.weight}lb` : ""}</div>; })}
                   </div>
                 ))}
               </div>
@@ -2686,11 +2934,13 @@ export default function App() {
 
       {showImport && <ImportModal existingHistory={state.history} onConfirm={importHistory} onClose={() => setShowImport(false)} />}
 
-      {showWorkoutImport && <WorkoutImportModal state={state} onImportWorkout={importCustomWorkout} onImportProgram={importProgramFromClaude} onClose={() => setShowWorkoutImport(false)} />}
+      {showWorkoutImport && <WorkoutImportModal state={state} onImportWorkout={importCustomWorkout} onImportProgram={importAiProgram} onClose={() => setShowWorkoutImport(false)} />}
 
-      {prCelebration && <PrCelebration prs={prCelebration} onClose={() => setPrCelebration(null)} />}
+      {prCelebration && <PrCelebration prs={prCelebration.prs} session={prCelebration.session} onClose={() => setPrCelebration(null)} />}
 
       {saveSession && <SaveWorkoutModal session={saveSession.session} exercises={saveSession.exercises} programs={state.programs} onSave={saveWorkoutAsProgram} onClose={() => setSaveSession(null)} />}
+
+      {editingSession && <EditSessionModal session={editingSession} onSave={saveEditedSession} onDelete={() => deleteSession(editingSession)} onClose={() => setEditingSession(null)} />}
 
       {showAddExercise && <AddExerciseModal existingNames={allExerciseNames(state)} onSave={addExerciseToLibrary} onClose={() => setShowAddExercise(false)} />}
 

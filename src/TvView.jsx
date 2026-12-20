@@ -32,11 +32,18 @@ function loadSnap() {
 function useWakeLock() {
   useEffect(() => {
     if (!navigator.wakeLock) return;
-    let lock = null;
-    const acquire = () => { if (document.visibilityState === "visible") navigator.wakeLock.request("screen").then((l) => { lock = l; }).catch(() => {}); };
+    let lock = null, cancelled = false;
+    const acquire = () => {
+      if (document.visibilityState !== "visible") return;
+      navigator.wakeLock.request("screen").then((l) => {
+        if (cancelled) { l.release().catch(() => {}); return; }
+        lock?.release().catch(() => {});
+        lock = l;
+      }).catch(() => {});
+    };
     acquire();
     document.addEventListener("visibilitychange", acquire);
-    return () => { document.removeEventListener("visibilitychange", acquire); lock?.release().catch(() => {}); };
+    return () => { cancelled = true; document.removeEventListener("visibilitychange", acquire); lock?.release().catch(() => {}); };
   }, []);
 }
 
@@ -53,7 +60,13 @@ function analyze(snap) {
     const sets = e.s.map(([w, r, c, at, p]) => ({ w, r, c: !!c, at, p }));
     const warm = e.wu.map(([w, r, d, p]) => ({ w, r, d: !!d, p }));
     const lastAt = Math.max(0, ...sets.map((s) => s.at));
-    return { i, name: e.n, weight: e.w, reps: e.r, light: !!e.light, sets, warm, lastAt, done: sets.length > 0 && sets.every((s) => s.c), doneCount: sets.filter((s) => s.c).length };
+    return {
+      i, name: e.n, weight: e.w, reps: e.r, light: !!e.light,
+      rpe: e.rpe || null, notes: e.note || null, restSec: e.rest || null,
+      sets, warm, lastAt,
+      done: sets.length > 0 && sets.every((s) => s.c),
+      doneCount: sets.filter((s) => s.c).length,
+    };
   });
   const lastAt = Math.max(0, ...ex.map((e) => e.lastAt));
   const firstAt = Math.min(Infinity, ...ex.flatMap((e) => e.sets.filter((s) => s.at).map((s) => s.at)));
@@ -66,7 +79,10 @@ function analyze(snap) {
   if (current) {
     const firstWarm = current.warm.findIndex((w) => !w.d);
     if (current.doneCount === 0 && firstWarm >= 0) step = { kind: "warm", idx: firstWarm };
-    else step = { kind: "work", idx: current.sets.findIndex((s) => !s.c) };
+    else {
+      const nextWork = current.sets.findIndex((s) => !s.c);
+      if (nextWork >= 0) step = { kind: "work", idx: nextWork };
+    }
   }
   const next = current ? ex.find((e) => !e.done && e.i > current.i) || ex.find((e) => !e.done && e !== current) || null : null;
   return { ex, lastAt, firstAt: Number.isFinite(firstAt) ? firstAt : null, allDone, current, step, next };
@@ -156,13 +172,16 @@ export default function TvView() {
     return () => { window.removeEventListener("keydown", onKey); clearTimeout(t); };
   }, []);
 
-  const a = useMemo(() => analyze(snap), [snap]);
-  if (!snap || error) return <PairingScreen code={code} status={status} error={error} />;
+  const activeSnap = snap && now - snap.t < STALE_MS ? snap : null;
+  const a = useMemo(() => analyze(activeSnap), [activeSnap]);
+  if (!activeSnap || error) return <PairingScreen code={code} status={status} error={error} />;
 
   const { ex, current, step, next, allDone, lastAt, firstAt } = a;
   const resting = !allDone && lastAt > 0 && now - lastAt < 30 * 60 * 1000;
   const restSec = resting ? (now - lastAt) / 1000 : 0;
-  const staleMin = Math.floor((now - snap.t) / 60000);
+  const targetRest = current?.restSec || null;
+  const restReady = resting && targetRest && restSec >= targetRest;
+  const staleMin = Math.floor((now - activeSnap.t) / 60000);
   const clock = new Date(now).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
   const curSet = current && step ? (step.kind === "warm" ? current.warm[step.idx] : current.sets[step.idx]) : null;
 
@@ -171,7 +190,7 @@ export default function TvView() {
       <header className="tv-header">
         <div>
           <div className="tv-brand">STRENGTH TRACKER</div>
-          <div className="tv-title">{snap.title}{snap.sub && <span className="tv-dim"> · {snap.sub}</span>}</div>
+          <div className="tv-title">{activeSnap.title}{activeSnap.sub && <span className="tv-dim"> · {activeSnap.sub}</span>}</div>
         </div>
         <div className="tv-header-right">
           {firstAt && <div className="tv-elapsed"><span className="tv-dim">WORKOUT</span> {fmtClock((now - firstAt) / 1000)}</div>}
@@ -193,10 +212,13 @@ export default function TvView() {
               <>
                 <div className="tv-now-label">
                   {step?.kind === "warm" ? <span className="tv-pink">WARMUP {step.idx + 1} OF {current.warm.length}</span>
-                    : <span className="tv-green">WORK SET {step.idx + 1} OF {current.sets.length}</span>}
+                    : step ? <span className="tv-green">WORK SET {step.idx + 1} OF {current.sets.length}</span>
+                    : <span className="tv-dim">NO SETS</span>}
                   {current.light && <span className="tv-blue"> · LIGHT DAY</span>}
+                  {current.rpe && <span className="tv-blue"> · {current.rpe}</span>}
                 </div>
                 <div className="tv-ex-name">{current.name}</div>
+                {current.notes && <div className="tv-note">{current.notes}</div>}
                 {curSet && (
                   <div className={`tv-target ${step.kind === "warm" ? "tv-pink" : "tv-green"}`}>
                     {curSet.w > 0 ? <>{fmtW(curSet.w)}<span className="tv-unit">lb</span></> : <span className="tv-unit">Bodyweight</span>}
@@ -209,7 +231,7 @@ export default function TvView() {
                     <div className="tv-chip-row">
                       <span className="tv-chip-label tv-pink">WARMUP</span>
                       {current.warm.map((w, i) => {
-                        const on = step.kind === "warm" && step.idx === i;
+                        const on = step?.kind === "warm" && step.idx === i;
                         return <div key={i} className={`tv-chip tv-chip-warm${w.d ? " is-done" : ""}${on ? " is-current" : ""}`}>{w.d ? "✓" : `${fmtW(w.w)}×${w.r}`}</div>;
                       })}
                     </div>
@@ -217,7 +239,7 @@ export default function TvView() {
                   <div className="tv-chip-row">
                     <span className="tv-chip-label tv-green">WORK</span>
                     {current.sets.map((st, i) => {
-                      const on = step.kind === "work" && step.idx === i;
+                      const on = step?.kind === "work" && step.idx === i;
                       return <div key={i} className={`tv-chip tv-chip-work${st.c ? " is-done" : ""}${on ? " is-current" : ""}`}>{st.c ? `✓ ${fmtW(st.w)}×${st.r}` : `${fmtW(st.w)}×${st.r}`}</div>;
                     })}
                   </div>
@@ -227,8 +249,10 @@ export default function TvView() {
           </section>
 
           <aside className="tv-side">
-            <div className={`tv-rest${resting ? " is-resting" : ""}`}>
-              <div className="tv-rest-label">{resting ? "RESTING" : allDone ? "DONE" : "READY"}</div>
+            <div className={`tv-rest${resting ? (restReady ? " is-ready" : " is-resting") : ""}`}>
+              <div className="tv-rest-label">
+                {resting ? (restReady ? `REST READY · ${fmtClock(targetRest)}` : targetRest ? `RESTING · GOAL ${fmtClock(targetRest)}` : "RESTING") : allDone ? "DONE" : "READY"}
+              </div>
               <div className="tv-rest-time">{resting ? fmtClock(restSec) : allDone ? "💪" : "GO"}</div>
               {!allDone && next && <div className="tv-rest-next"><span className="tv-dim">After this:</span> {next.name}</div>}
             </div>

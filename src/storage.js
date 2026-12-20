@@ -29,7 +29,10 @@ export function readLocalState() {
     const state = JSON.parse(raw);
     if (state && typeof state === "object") return { state, ok: true };
   } catch { /* fall through */ }
-  try { localStorage.setItem(CORRUPT_PREFIX + Date.now(), raw); } catch { /* ignore */ }
+  try {
+    const stashKey = `${CORRUPT_PREFIX}latest`;
+    if (localStorage.getItem(stashKey) !== raw) localStorage.setItem(stashKey, raw);
+  } catch { /* ignore */ }
   return { state: null, ok: false };
 }
 
@@ -107,8 +110,16 @@ export async function mirrorState(state) {
 // Lists recoverable backups, newest first: [{ key, savedAt, sessions, state }].
 export async function listBackups() {
   try {
-    const keys = (await tx("readonly", (s) => s.getAllKeys())) || [];
-    const entries = await Promise.all(keys.map(async (k) => ({ key: String(k), ...(await tx("readonly", (s) => s.get(k))) })));
+    const db = await openDb();
+    const entries = await new Promise((resolve, reject) => {
+      const t = db.transaction(DB_STORE, "readonly");
+      const store = t.objectStore(DB_STORE);
+      const keysReq = store.getAllKeys();
+      const valsReq = store.getAll();
+      t.oncomplete = () => resolve((keysReq.result || []).map((k, i) => ({ key: String(k), ...(valsReq.result?.[i] || {}) })));
+      t.onerror = () => reject(t.error);
+      t.onabort = () => reject(t.error);
+    });
     return entries
       .filter((e) => e.state && typeof e.state === "object")
       .map((e) => ({ ...e, sessions: e.state.history?.length || 0 }))

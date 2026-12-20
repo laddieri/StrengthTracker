@@ -78,7 +78,7 @@ export async function publish(topic, message) {
 // message and every new one, and onStatus("connecting" | "live" | "offline").
 // Returns an unsubscribe function.
 export function subscribe(topic, { onMessage, onStatus }) {
-  let closed = false, es = null, retry = null, lastId = null;
+  let closed = false, es = null, retry = null, lastId = null, retryMs = 2000;
   const deliver = (m) => {
     if (!m || m.event !== "message" || m.id === lastId) return;
     lastId = m.id;
@@ -96,7 +96,7 @@ export function subscribe(topic, { onMessage, onStatus }) {
       .finally(() => {
         if (closed) return;
         es = new EventSource(`${RELAY}/${topic}/sse?since=${encodeURIComponent(lastId || pollStart)}`);
-        es.onopen = () => onStatus?.("live");
+        es.onopen = () => { retryMs = 2000; onStatus?.("live"); };
         es.onmessage = (e) => { try { deliver(JSON.parse(e.data)); } catch { /* ignore */ } };
         // Reconnect ourselves (re-polling, resuming after the last message
         // seen) rather than relying on EventSource's own retry.
@@ -104,7 +104,8 @@ export function subscribe(topic, { onMessage, onStatus }) {
           es.close();
           onStatus?.("offline");
           clearTimeout(retry);
-          retry = setTimeout(open, 3000);
+          retry = setTimeout(open, retryMs);
+          retryMs = Math.min(retryMs * 2, 30000);
         };
       });
   };
