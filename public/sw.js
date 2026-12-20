@@ -1,7 +1,7 @@
 // Simple offline-capable service worker for StrengthTracker.
 // App shell is cached on install; same-origin GETs use stale-while-revalidate
 // so the installed PWA keeps working without a network connection.
-const CACHE = "strengthtracker-v1";
+const CACHE = "strengthtracker-v2";
 const APP_SHELL = ["/", "/index.html", "/manifest.webmanifest", "/icon-192.png", "/icon-512.png"];
 
 self.addEventListener("install", (event) => {
@@ -36,10 +36,18 @@ self.addEventListener("fetch", (event) => {
   const url = new URL(request.url);
   if (url.origin !== self.location.origin) return;
 
-  // SPA navigations: serve cached app shell when offline.
+  // SPA navigations: fetch fresh shell and update cache; fall back to cache offline.
   if (request.mode === "navigate") {
     event.respondWith(
-      fetch(request).catch(() => caches.match("/index.html").then((r) => r || caches.match("/")))
+      fetch(request)
+        .then((res) => {
+          if (res && res.status === 200 && url.pathname === "/") {
+            const copy = res.clone();
+            caches.open(CACHE).then((cache) => cache.put("/index.html", copy));
+          }
+          return res;
+        })
+        .catch(() => caches.match("/index.html").then((r) => r || caches.match("/")))
     );
     return;
   }
