@@ -1,0 +1,121 @@
+rules_version = '2';
+
+// Assumed Data Model:
+// - Collection profiles (ID: {userId} == request.auth.uid) ->
+//   ownerId: string (required, immutable, == userId),
+//   version: int (required, == 1),
+//   updatedAt: number (required, >= 0),
+//   stateJson: string (required, 2..250000 chars)
+// - Collection workouts (ID: {ownerId}_{sessionKey}) ->
+//   ownerId: string (required, immutable, == request.auth.uid),
+//   sessionKey: string (required, immutable, 1..120 chars, ^[a-zA-Z0-9._:-]+$),
+//   date: number (required, >= 0),
+//   programName: string (required, 0..120 chars),
+//   dayLabel: string (required, 0..60 chars),
+//   updatedAt: number (required, >= 0),
+//   payloadJson: string (required, 2..100000 chars)
+//
+// Access Matrix:
+// - Collection profiles -> get, delete: owner only (request.auth.uid == userId);
+//   list: denied; create: owner only with valid UserProfile;
+//   update: owner only with valid UserProfile and immutable ownerId.
+// - Collection workouts -> get, list: owner only (resource.data.ownerId == request.auth.uid);
+//   create: owner only with valid WorkoutSession and workoutId == {uid}_{sessionKey};
+//   update: owner only with valid WorkoutSession and immutable ownerId/sessionKey;
+//   delete: owner only (resource.data.ownerId == request.auth.uid).
+// - All other paths -> denied by default.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isValidProfile(data, userId) {
+      return hasRequiredFields(['ownerId', 'version', 'updatedAt', 'stateJson'])
+        && hasOnlyAllowedFields(['ownerId', 'version', 'updatedAt', 'stateJson'])
+        && data.ownerId is string
+        && data.ownerId == userId
+        && data.version is int
+        && data.version == 1
+        && data.updatedAt is number
+        && data.updatedAt >= 0
+        && data.stateJson is string
+        && data.stateJson.size() >= 2
+        && data.stateJson.size() <= 250000;
+    }
+
+    function isValidWorkout(data, workoutId) {
+      return hasRequiredFields(['ownerId', 'sessionKey', 'date', 'programName', 'dayLabel', 'updatedAt', 'payloadJson'])
+        && hasOnlyAllowedFields(['ownerId', 'sessionKey', 'date', 'programName', 'dayLabel', 'updatedAt', 'payloadJson'])
+        && data.ownerId is string
+        && data.ownerId.size() > 0
+        && data.ownerId.size() <= 128
+        && data.sessionKey is string
+        && data.sessionKey.size() > 0
+        && data.sessionKey.size() <= 120
+        && data.sessionKey.matches('^[a-zA-Z0-9._:-]+$')
+        && workoutId == data.ownerId + '_' + data.sessionKey
+        && data.date is number
+        && data.date >= 0
+        && data.programName is string
+        && data.programName.size() <= 120
+        && data.dayLabel is string
+        && data.dayLabel.size() <= 60
+        && data.updatedAt is number
+        && data.updatedAt >= 0
+        && data.payloadJson is string
+        && data.payloadJson.size() >= 2
+        && data.payloadJson.size() <= 100000;
+    }
+
+    function isWorkoutDocOwnerPrefix(workoutId) {
+      return isAuthenticated()
+        && workoutId.size() > request.auth.uid.size() + 1
+        && workoutId[0:request.auth.uid.size() + 1] == request.auth.uid + '_';
+    }
+
+    match /profiles/{userId} {
+      allow get, delete: if isOwner(userId);
+      allow list: if false;
+      allow create: if isOwner(userId) && isValidProfile(request.resource.data, userId);
+      allow update: if isOwner(userId)
+        && isValidProfile(request.resource.data, userId)
+        && areImmutableFieldsUnchanged(['ownerId']);
+    }
+
+    match /workouts/{workoutId} {
+      allow list: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+      allow get, delete: if isAuthenticated()
+        && ((resource != null && resource.data.ownerId == request.auth.uid)
+          || (resource == null && isWorkoutDocOwnerPrefix(workoutId)));
+      allow create: if isAuthenticated()
+        && request.resource.data.ownerId == request.auth.uid
+        && isValidWorkout(request.resource.data, workoutId);
+      allow update: if isAuthenticated()
+        && resource.data.ownerId == request.auth.uid
+        && areImmutableFieldsUnchanged(['ownerId', 'sessionKey'])
+        && isValidWorkout(request.resource.data, workoutId);
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

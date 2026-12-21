@@ -1,0 +1,11 @@
+{
+  "apiKey": "AIzaSyCRKXASQHM23oJ7S10gl4uEZD5zA-hBE40",
+  "appId": "1:116640338863:web:39e3eb720e64caa761555a",
+  "authDomain": "intelligent-run-qskhn.firebaseapp.com",
+  "messagingSenderId": "116640338863",
+  "projectId": "intelligent-run-qskhn",
+  "projectNumber": "116640338863",
+  "storageBucket": "intelligent-run-qskhn.firebasestorage.app",
+  "version": "2",
+  "firestoreDatabaseId": "strengthtracker-db"
+}

@@ -3,6 +3,8 @@ import { STORAGE_KEY, readLocalState, writeLocalState, requestPersistence, mirro
 import { deriveLink, encryptMessage, publish, normalizeCode, isValidCode, formatCode, cryptoAvailable, MAX_MESSAGE_BYTES } from "./tvLink.js";
 import { fmtDuration, parseWorkoutImport, toStoredExercise, buildAiPrompt, buildSessionExport, buildRecentExport } from "./aiImport.js";
 import { APP_BUILD, subscribeUpdateReady, checkForUpdates, applyUpdate, forceRefreshApp } from "./pwaUpdate.js";
+import { subscribeAuth, signInGoogle, signOutGoogle, saveCloudProfile, upsertCloudWorkouts, deleteCloudWorkout, initialCloudSync, replaceCloudState, subscribeCloud, getStandaloneSignInUrl } from "./cloudClient.js";
+import { extractProfileFields, sessionKeyFor } from "./cloudSync.js";
 
 const EXERCISE_LIBRARY = [
   { name: "Squat",                defaultSets: 3, defaultReps: 5, increment: 5,   category: "Lower" },
@@ -2218,6 +2220,123 @@ function AppVersionSection({ updateReady }) {
   );
 }
 
+const LOCAL_PROFILE_TS_KEY = "strengthtracker_profile_ts";
+function readProfileTs() {
+  try { return Number(localStorage.getItem(LOCAL_PROFILE_TS_KEY)) || 0; } catch { return 0; }
+}
+function writeProfileTs(ts) {
+  try { localStorage.setItem(LOCAL_PROFILE_TS_KEY, String(ts)); } catch { /* ignore */ }
+}
+function cloudErrText(err) {
+  const raw = err?.message || String(err || "Sync failed");
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed?.error) return parsed.error;
+  } catch { /* plain message */ }
+  return raw;
+}
+
+// Settings section: optional Google Sign-In for automatic cross-device cloud
+// backup & sync via Firebase Auth + Cloud Firestore.
+function CloudSyncSection({ user, status, workoutCount, onSyncNow }) {
+  const [busy, setBusy] = useState(false);
+  const [authFeedback, setAuthFeedback] = useState(null);
+
+  const onSignIn = async () => {
+    setBusy(true);
+    setAuthFeedback(null);
+    const res = await signInGoogle();
+    setBusy(false);
+    if (!res.ok && !res.redirecting) {
+      setAuthFeedback({
+        message: res.message || "Couldn't sign in with Google.",
+        showOpenInBrowser: !!res.showOpenInBrowser,
+        standaloneUrl: res.standaloneUrl || getStandaloneSignInUrl(),
+      });
+    }
+  };
+
+  const onSignOut = async () => {
+    setBusy(true);
+    setAuthFeedback(null);
+    try { await signOutGoogle(); }
+    catch (err) { setAuthFeedback({ message: err?.message || "Couldn't sign out.", showOpenInBrowser: false }); }
+    setBusy(false);
+  };
+
+  const syncTime = status.at ? new Date(status.at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) : null;
+
+  return (
+    <div style={{ marginTop: 24 }}>
+      <div style={{ fontSize: 10, color: "#808080", fontFamily: "monospace", letterSpacing: 1, marginBottom: 8 }}>CLOUD SYNC</div>
+      <div style={{ background: "#1c1c1c", border: "1px solid #383838", borderRadius: 8, padding: "12px 14px" }}>
+        {!user ? (
+          <>
+            <div style={{ fontSize: 11, color: "#909090", fontFamily: "monospace", lineHeight: 1.6 }}>
+              Sign in with Google to back up your workouts, programs, and settings to the cloud and sync across your phone and desktop. Your local workouts merge automatically on sign-in.
+            </div>
+            {authFeedback && (
+              <div style={{ fontSize: 10, color: "#f7a07e", fontFamily: "monospace", marginTop: 8, lineHeight: 1.5 }}>
+                {authFeedback.message}
+                {authFeedback.showOpenInBrowser && (
+                  <div style={{ marginTop: 6 }}>
+                    <a
+                      href={authFeedback.standaloneUrl || getStandaloneSignInUrl()}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      style={{ color: "#c8f542", textDecoration: "underline", fontWeight: 700 }}
+                    >
+                      Open in Browser to Sign In ↗
+                    </a>
+                  </div>
+                )}
+              </div>
+            )}
+            <div>
+              <button onClick={onSignIn} disabled={busy} style={smallBtn(true)}>
+                {busy ? "SIGNING IN…" : "SIGN IN WITH GOOGLE"}
+              </button>
+            </div>
+          </>
+        ) : (
+          <>
+            <div style={{ fontSize: 12, color: "#e0e0e0", fontWeight: 700 }}>
+              {user.displayName || user.email}
+            </div>
+            {user.displayName && user.email && (
+              <div style={{ fontSize: 10, color: "#808080", fontFamily: "monospace", marginTop: 2 }}>{user.email}</div>
+            )}
+            <div style={{
+              fontSize: 10,
+              fontFamily: "monospace",
+              marginTop: 6,
+              lineHeight: 1.5,
+              color: status.state === "error" ? "#f7a07e" : status.state === "synced" ? "#c8f542" : "#909090",
+            }}>
+              {status.state === "syncing"
+                ? "Syncing with cloud…"
+                : status.state === "error"
+                  ? `Sync error: ${status.error}`
+                  : status.state === "synced"
+                    ? `✓ Synced · ${workoutCount} workout${workoutCount === 1 ? "" : "s"}${syncTime ? ` · ${syncTime}` : ""}`
+                    : "Connected to cloud sync."}
+            </div>
+            {authFeedback && (
+              <div style={{ fontSize: 10, color: "#f7a07e", fontFamily: "monospace", marginTop: 6 }}>{authFeedback.message}</div>
+            )}
+            <div>
+              <button onClick={onSyncNow} disabled={busy || status.state === "syncing"} style={smallBtn(true)}>
+                {status.state === "syncing" ? "SYNCING…" : "↻ SYNC NOW"}
+              </button>
+              <button onClick={onSignOut} disabled={busy} style={smallBtn(false)}>SIGN OUT</button>
+            </div>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
 export default function App() {
   const [load] = useState(initialLoad);
   const [state, setState] = useState(load.state);
@@ -2229,6 +2348,14 @@ export default function App() {
   const [updateReady, setUpdateReady] = useState(false);
   const [updateDismissed, setUpdateDismissed] = useState(false);
   useEffect(() => subscribeUpdateReady(setUpdateReady), []);
+  const [cloudUser, setCloudUser] = useState(null);
+  const [cloudStatus, setCloudStatus] = useState({ state: "idle", at: null, error: null });
+  const cloudReadyRef = useRef(false);
+  const lastProfileSyncAtRef = useRef(0);
+  const lastSyncedProfileJsonRef = useRef(null);
+  const profileMountRef = useRef(true);
+  const stateRef = useRef(state);
+  stateRef.current = state;
   const [view, setView] = useState("workout");
   const [initActive] = useState(loadActive);
   const [completedSets, setCompletedSets] = useState(initActive.completedSets);
@@ -2258,12 +2385,133 @@ export default function App() {
     try { setNotifPermission(await Notification.requestPermission()); } catch { /* ignore */ }
   };
 
+  const syncCloudWorkouts = useCallback((fn) => {
+    if (!cloudUser) return;
+    setCloudStatus((prev) => ({ ...prev, state: "syncing", error: null }));
+    Promise.resolve()
+      .then(() => fn(cloudUser.uid))
+      .then(() => setCloudStatus({ state: "synced", at: Date.now(), error: null }))
+      .catch((err) => setCloudStatus((prev) => ({ ...prev, state: "error", error: cloudErrText(err) })));
+  }, [cloudUser]);
+
+  // Firebase Auth + realtime Cloud Firestore sync (optional — no login wall).
+  useEffect(() => {
+    let active = true;
+    let unsubCloud = null;
+    const unsubAuth = subscribeAuth(async (user) => {
+      unsubCloud?.();
+      unsubCloud = null;
+      cloudReadyRef.current = false;
+      setCloudUser(user || null);
+      if (!user) {
+        setCloudStatus({ state: "idle", at: null, error: null });
+        return;
+      }
+      setCloudStatus({ state: "syncing", at: null, error: null });
+      try {
+        const res = await initialCloudSync(user.uid, stateRef.current, readProfileTs());
+        if (!active) return;
+        lastProfileSyncAtRef.current = res.profileUpdatedAt;
+        writeProfileTs(res.profileUpdatedAt);
+        const mergedState = normalizeState({
+          ...(res.nextProfileFields ? { ...stateRef.current, ...res.nextProfileFields } : stateRef.current),
+          history: res.mergedHistory,
+        });
+        lastSyncedProfileJsonRef.current = JSON.stringify(extractProfileFields(mergedState));
+        setState(mergedState);
+        cloudReadyRef.current = true;
+        setCloudStatus({ state: "synced", at: Date.now(), error: null });
+
+        unsubCloud = subscribeCloud(user.uid, {
+          onProfile: ({ fields, updatedAt }) => {
+            if (!active || updatedAt <= lastProfileSyncAtRef.current) return;
+            lastProfileSyncAtRef.current = updatedAt;
+            writeProfileTs(updatedAt);
+            setState((s) => {
+              const next = normalizeState({ ...s, ...fields, history: s.history });
+              lastSyncedProfileJsonRef.current = JSON.stringify(extractProfileFields(next));
+              return next;
+            });
+            setCloudStatus({ state: "synced", at: Date.now(), error: null });
+          },
+          onWorkouts: (remoteHistory) => {
+            if (!active) return;
+            setState((s) => {
+              if (JSON.stringify(s.history) === JSON.stringify(remoteHistory)) return s;
+              return { ...s, history: remoteHistory };
+            });
+            setCloudStatus({ state: "synced", at: Date.now(), error: null });
+          },
+          onError: (err) => {
+            if (!active) return;
+            setCloudStatus((prev) => ({ ...prev, state: "error", error: cloudErrText(err) }));
+          },
+        });
+      } catch (err) {
+        if (!active) return;
+        setCloudStatus({ state: "error", at: null, error: cloudErrText(err) });
+      }
+    });
+    return () => {
+      active = false;
+      unsubCloud?.();
+      unsubAuth();
+    };
+  }, []);
+
+  const manualCloudSync = useCallback(async () => {
+    if (!cloudUser) return;
+    setCloudStatus((prev) => ({ ...prev, state: "syncing", error: null }));
+    try {
+      const res = await initialCloudSync(cloudUser.uid, stateRef.current, readProfileTs());
+      lastProfileSyncAtRef.current = res.profileUpdatedAt;
+      writeProfileTs(res.profileUpdatedAt);
+      const mergedState = normalizeState({
+        ...(res.nextProfileFields ? { ...stateRef.current, ...res.nextProfileFields } : stateRef.current),
+        history: res.mergedHistory,
+      });
+      lastSyncedProfileJsonRef.current = JSON.stringify(extractProfileFields(mergedState));
+      setState(mergedState);
+      cloudReadyRef.current = true;
+      setCloudStatus({ state: "synced", at: Date.now(), error: null });
+    } catch (err) {
+      setCloudStatus((prev) => ({ ...prev, state: "error", error: cloudErrText(err) }));
+    }
+  }, [cloudUser]);
+
+  // Track local profile changes and debounce writes to /profiles/{uid}.
+  const profileJson = useMemo(() => JSON.stringify(extractProfileFields(state)), [state]);
+  useEffect(() => {
+    if (profileMountRef.current) { profileMountRef.current = false; return; }
+    if (saveBlocked) return;
+    if (profileJson === lastSyncedProfileJsonRef.current) return;
+    const changedAt = Date.now();
+    writeProfileTs(changedAt);
+    if (!cloudUser || !cloudReadyRef.current) return;
+    let cancelled = false;
+    const t = setTimeout(async () => {
+      const now = Date.now();
+      try {
+        await saveCloudProfile(cloudUser.uid, stateRef.current, now);
+        if (cancelled) return;
+        lastProfileSyncAtRef.current = now;
+        lastSyncedProfileJsonRef.current = profileJson;
+        writeProfileTs(now);
+        setCloudStatus({ state: "synced", at: now, error: null });
+      } catch (err) {
+        if (!cancelled) setCloudStatus((prev) => ({ ...prev, state: "error", error: cloudErrText(err) }));
+      }
+    }, 1500);
+    return () => { cancelled = true; clearTimeout(t); };
+  }, [profileJson, cloudUser, saveBlocked]);
+
   const importHistory = (sessions, latestWeights) => {
     setState((s) => ({
       ...s,
       history: [...s.history, ...sessions].sort((a, b) => a.date - b.date),
       weights: { ...s.weights, ...latestWeights },
     }));
+    syncCloudWorkouts((uid) => upsertCloudWorkouts(uid, sessions));
     setShowImport(false);
     setView("history");
   };
@@ -2326,15 +2574,23 @@ export default function App() {
 
   const matchSession = (a, b) => (a.id && b.id ? a.id === b.id : a === b || (a.date === b.date && a.programName === b.programName));
   const saveEditedSession = (updated) => {
-    setState((s) => ({ ...s, history: s.history.map((item) => (matchSession(item, editingSession) ? updated : item)) }));
-    setJustFinished((jf) => (jf && matchSession(jf.session, editingSession) ? { ...jf, session: updated } : jf));
+    const prevSession = editingSession;
+    setState((s) => ({ ...s, history: s.history.map((item) => (matchSession(item, prevSession) ? updated : item)) }));
+    setJustFinished((jf) => (jf && matchSession(jf.session, prevSession) ? { ...jf, session: updated } : jf));
     setEditingSession(null);
+    syncCloudWorkouts(async (uid) => {
+      await upsertCloudWorkouts(uid, [updated]);
+      if (prevSession && sessionKeyFor(prevSession) !== sessionKeyFor(updated)) {
+        await deleteCloudWorkout(uid, prevSession);
+      }
+    });
   };
   const deleteSession = (target) => {
     if (!confirm(`Delete "${target.programName}" from ${new Date(target.date).toLocaleDateString()}?`)) return;
     setState((s) => ({ ...s, history: s.history.filter((item) => !matchSession(item, target)) }));
     setJustFinished((jf) => (jf && matchSession(jf.session, target) ? null : jf));
     setEditingSession((cur) => (cur && matchSession(cur, target) ? null : cur));
+    syncCloudWorkouts((uid) => deleteCloudWorkout(uid, target));
   };
 
   // Load a past session as a fresh custom workout (same exercises and weights),
@@ -2398,16 +2654,32 @@ export default function App() {
   useEffect(() => {
     const onStorage = (e) => {
       if (e.key !== STORAGE_KEY || !e.newValue) return;
-      try { fromOtherTab.current = true; setState(normalizeState(JSON.parse(e.newValue))); } catch { fromOtherTab.current = false; }
+      try {
+        fromOtherTab.current = true;
+        const next = normalizeState(JSON.parse(e.newValue));
+        lastSyncedProfileJsonRef.current = JSON.stringify(extractProfileFields(next));
+        setState(next);
+      } catch { fromOtherTab.current = false; }
     };
     window.addEventListener("storage", onStorage);
     return () => window.removeEventListener("storage", onStorage);
   }, []);
 
   const restoreState = (restored) => {
-    setState(normalizeState(restored));
+    const normalized = normalizeState(restored);
+    lastSyncedProfileJsonRef.current = JSON.stringify(extractProfileFields(normalized));
+    setState(normalized);
     setSaveBlocked(false);
     setRecoverable(null);
+    if (cloudUser) {
+      syncCloudWorkouts(async (uid) => {
+        const now = await replaceCloudState(uid, normalized);
+        lastProfileSyncAtRef.current = now;
+        writeProfileTs(now);
+      });
+    } else {
+      writeProfileTs(Date.now());
+    }
   };
   const startFresh = () => {
     if (!confirm("Start with empty data? Your unreadable data stays saved separately in this browser, but the app will stop using it.")) return;
@@ -2681,6 +2953,7 @@ export default function App() {
       history: [...s.history, session],
       ...(inCustom ? { customWorkout: { exercises: [] } } : { currentDayIndex: (state.currentDayIndex + 1) % program.length }),
     }));
+    syncCloudWorkouts((uid) => upsertCloudWorkouts(uid, [session]));
     resetActiveWorkout();
     if (inCustom && state.programMode) setIsCustomMode(false);
     setJustFinished({ session, prs });
@@ -2932,6 +3205,7 @@ export default function App() {
         {view === "equipment" && <>
           <EquipmentView equipment={state.equipment} onUpdate={updateEquipment} notifPermission={notifPermission} onEnableNotifications={enableNotifications} programMode={state.programMode} onToggleProgramMode={setProgramMode} autoIncrement={state.autoIncrement} onToggleAutoIncrement={setAutoIncrement} />
           <TvLinkSection code={tvCode} status={tvStatus} onPair={pairTv} onUnpair={unpairTv} />
+          <CloudSyncSection user={cloudUser} status={cloudStatus} workoutCount={state.history.length} onSyncNow={manualCloudSync} />
           <DataSection state={state} persisted={persisted} onRestore={restoreState} lastExport={lastExport} onExported={setLastExport} />
           <AppVersionSection updateReady={updateReady} />
         </>}
