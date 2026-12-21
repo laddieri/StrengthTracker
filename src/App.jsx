@@ -2,6 +2,7 @@ import { useState, useEffect, useRef, useMemo, useCallback } from "react";
 import { STORAGE_KEY, readLocalState, writeLocalState, requestPersistence, mirrorState, listBackups, exportBackup, lastExportTime, parseBackup } from "./storage.js";
 import { deriveLink, encryptMessage, publish, normalizeCode, isValidCode, formatCode, cryptoAvailable, MAX_MESSAGE_BYTES } from "./tvLink.js";
 import { fmtDuration, parseWorkoutImport, toStoredExercise, buildAiPrompt, buildSessionExport, buildRecentExport } from "./aiImport.js";
+import { APP_BUILD, subscribeUpdateReady, checkForUpdates, applyUpdate, forceRefreshApp } from "./pwaUpdate.js";
 
 const EXERCISE_LIBRARY = [
   { name: "Squat",                defaultSets: 3, defaultReps: 5, increment: 5,   category: "Lower" },
@@ -2177,6 +2178,46 @@ function DataSection({ state, persisted, onRestore, lastExport, onExported }) {
   );
 }
 
+// Settings section: show running build ID, check for a newer PWA release, or
+// safely force-refresh cached app files without touching saved workouts.
+function AppVersionSection({ updateReady }) {
+  const [status, setStatus] = useState(null); // null | "checking" | "current" | "update" | "offline"
+  const [refreshing, setRefreshing] = useState(false);
+
+  const onCheck = async () => {
+    setStatus("checking");
+    const res = await checkForUpdates();
+    setStatus(res);
+  };
+  const onForceRefresh = async () => {
+    setRefreshing(true);
+    await forceRefreshApp();
+  };
+  const hasUpdate = updateReady || status === "update";
+
+  return (
+    <div style={{ marginTop: 24 }}>
+      <div style={{ fontSize: 10, color: "#808080", fontFamily: "monospace", letterSpacing: 1, marginBottom: 8 }}>APP UPDATES</div>
+      <div style={{ background: "#1c1c1c", border: "1px solid #383838", borderRadius: 8, padding: "12px 14px" }}>
+        <div style={{ fontSize: 11, color: "#909090", fontFamily: "monospace", lineHeight: 1.6 }}>
+          Running build <span style={{ color: "#d0d0d0", fontWeight: 700 }}>{APP_BUILD}</span>. Updating or force-refreshing only reloads app files and never deletes your workouts.
+        </div>
+        {status && status !== "checking" && (
+          <div style={{ fontSize: 10, fontFamily: "monospace", marginTop: 6, color: hasUpdate ? "#c8f542" : status === "offline" ? "#f7a07e" : "#808080" }}>
+            {hasUpdate ? "✓ New version available — tap Update Now to load it." : status === "offline" ? "Couldn't reach the server (offline?)." : "✓ You're on the latest version."}
+          </div>
+        )}
+        <div>
+          {hasUpdate
+            ? <button onClick={applyUpdate} style={smallBtn(true)}>↻ UPDATE NOW</button>
+            : <button onClick={onCheck} disabled={status === "checking"} style={smallBtn(true)}>{status === "checking" ? "CHECKING…" : "↻ CHECK FOR UPDATES"}</button>}
+          <button onClick={onForceRefresh} disabled={refreshing} style={smallBtn(false)}>{refreshing ? "REFRESHING…" : "⟳ FORCE REFRESH APP"}</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export default function App() {
   const [load] = useState(initialLoad);
   const [state, setState] = useState(load.state);
@@ -2185,6 +2226,9 @@ export default function App() {
   const [recoverable, setRecoverable] = useState(null);
   const [persisted, setPersisted] = useState(null);
   const [lastExport, setLastExport] = useState(lastExportTime);
+  const [updateReady, setUpdateReady] = useState(false);
+  const [updateDismissed, setUpdateDismissed] = useState(false);
+  useEffect(() => subscribeUpdateReady(setUpdateReady), []);
   const [view, setView] = useState("workout");
   const [initActive] = useState(loadActive);
   const [completedSets, setCompletedSets] = useState(initActive.completedSets);
@@ -2716,6 +2760,15 @@ export default function App() {
       </div>
 
       <div style={{ maxWidth: 580, margin: "0 auto", padding: "16px 14px 80px" }}>
+        {updateReady && !updateDismissed && (
+          <div style={bannerStyle("#c8f542")}>
+            A new version of StrengthTracker is ready. Your workout progress is saved.
+            <div>
+              <button onClick={applyUpdate} style={smallBtn(true)}>↻ UPDATE NOW</button>
+              <button onClick={() => setUpdateDismissed(true)} style={smallBtn(false)}>LATER</button>
+            </div>
+          </div>
+        )}
         <DataBanner saveBlocked={saveBlocked} saveError={saveError} recoverable={recoverable} onRestore={restoreState} onStartFresh={startFresh} onDismiss={() => setRecoverable(null)} onOpenSettings={() => setView("equipment")} historyCount={state.history.length} lastExport={lastExport} />
         {view === "workout" && <>
           {inCustom ? (
@@ -2880,6 +2933,7 @@ export default function App() {
           <EquipmentView equipment={state.equipment} onUpdate={updateEquipment} notifPermission={notifPermission} onEnableNotifications={enableNotifications} programMode={state.programMode} onToggleProgramMode={setProgramMode} autoIncrement={state.autoIncrement} onToggleAutoIncrement={setAutoIncrement} />
           <TvLinkSection code={tvCode} status={tvStatus} onPair={pairTv} onUnpair={unpairTv} />
           <DataSection state={state} persisted={persisted} onRestore={restoreState} lastExport={lastExport} onExported={setLastExport} />
+          <AppVersionSection updateReady={updateReady} />
         </>}
 
         {view === "programs" && <>
