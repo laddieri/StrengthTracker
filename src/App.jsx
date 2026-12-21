@@ -5,6 +5,7 @@ import { fmtDuration, parseWorkoutImport, toStoredExercise, buildAiPrompt, build
 import { APP_BUILD, subscribeUpdateReady, checkForUpdates, applyUpdate, forceRefreshApp } from "./pwaUpdate.js";
 import { subscribeAuth, signInGoogle, signOutGoogle, saveCloudProfile, upsertCloudWorkouts, deleteCloudWorkout, initialCloudSync, replaceCloudState, subscribeCloud, getStandaloneSignInUrl } from "./cloudClient.js";
 import { extractProfileFields, sessionKeyFor } from "./cloudSync.js";
+import DashboardView from "./DashboardView.jsx";
 
 const EXERCISE_LIBRARY = [
   { name: "Squat",                defaultSets: 3, defaultReps: 5, increment: 5,   category: "Lower" },
@@ -1081,37 +1082,6 @@ function CalendarView({ history, onSaveAsProgram, onRepeat, onEdit, onDelete }) 
           </div>
         </>
       ); })()}
-    </div>
-  );
-}
-
-function RecordsView({ history, exerciseList = EXERCISE_LIBRARY }) {
-  const rows = useMemo(() => MAJOR_LIFTS.map((lift) => {
-    let single = null, five = null, catColor = "#9a9a9a";
-    lift.names.forEach((nm) => {
-      const libCat = exerciseList.find((e) => e.name === nm)?.category;
-      if (libCat && CATEGORY_COLORS[libCat]) catColor = CATEGORY_COLORS[libCat];
-      const st = getExerciseStats(history, nm);
-      if (st.heaviestSingle && (!single || st.heaviestSingle.weight > single.weight)) single = st.heaviestSingle;
-      if (st.topFive && (!five || st.topFive.weight > five.weight)) five = st.topFive;
-    });
-    return { label: lift.label, single, five, catColor };
-  }), [history, exerciseList]);
-  return (
-    <div>
-      <div style={{ fontSize: 22, fontWeight: 900, letterSpacing: 2, marginBottom: 6 }}>RECORDS</div>
-      <div style={{ fontSize: 11, color: "#707070", fontFamily: "monospace", marginBottom: 18 }}>current single-rep & 5-rep PRs for the major lifts</div>
-      <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-        {rows.map(({ label, single, five, catColor }) => (
-          <div key={label} style={{ background: "#181818", border: "1px solid #383838", borderLeft: `3px solid ${catColor}`, borderRadius: 10, padding: "14px 16px" }}>
-            <div style={{ fontSize: 16, fontWeight: 800, color: "#e8e8e8", marginBottom: 10 }}>{label}</div>
-            <div style={{ display: "flex", gap: 10 }}>
-              <PrCard label="HEAVIEST SINGLE" value={single ? `${single.weight}lb` : ""} sub={single ? new Date(single.date).toLocaleDateString() : "no sets logged yet"} />
-              <PrCard label="TOP SET OF 5" value={five ? `${five.weight}lb` : ""} sub={five ? new Date(five.date).toLocaleDateString() : "no 5-rep sets logged"} />
-            </div>
-          </div>
-        ))}
-      </div>
     </div>
   );
 }
@@ -3024,15 +2994,15 @@ export default function App() {
         </div>
         <div className="app-nav">
           {nav("Workout", view === "workout", () => setView("workout"))}
+          {nav("Dashboard", view === "dashboard", () => setView("dashboard"))}
           {nav("Exercises", view === "exercises", () => { setSelectedExercise(null); setView("exercises"); })}
-          {nav("Records", view === "records", () => setView("records"))}
           {nav("History", view === "history", () => setView("history"))}
           {nav("Programs", view === "programs", () => setView("programs"))}
           {nav("Settings", view === "equipment", () => setView("equipment"))}
         </div>
       </div>
 
-      <div style={{ maxWidth: 580, margin: "0 auto", padding: "16px 14px 80px" }}>
+      <div style={{ maxWidth: view === "dashboard" ? 960 : 580, margin: "0 auto", padding: "16px 14px 80px" }}>
         {updateReady && !updateDismissed && (
           <div style={bannerStyle("#c8f542")}>
             A new version of StrengthTracker is ready. Your workout progress is saved.
@@ -3200,7 +3170,7 @@ export default function App() {
               </>
         )}
 
-        {view === "records" && <RecordsView history={state.history} exerciseList={exerciseList} />}
+        {view === "dashboard" && <DashboardView history={state.history} exerciseList={exerciseList} onOpenExercise={openExerciseDetail} />}
 
         {view === "equipment" && <>
           <EquipmentView equipment={state.equipment} onUpdate={updateEquipment} notifPermission={notifPermission} onEnableNotifications={enableNotifications} programMode={state.programMode} onToggleProgramMode={setProgramMode} autoIncrement={state.autoIncrement} onToggleAutoIncrement={setAutoIncrement} />
