@@ -1,0 +1,82 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "User Profile & App State",
+      "description": "Private per-user StrengthTracker configuration, programs, weights, equipment, and exercise settings (excluding workout history).",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owner; matches the document ID.",
+          "maxLength": 128
+        },
+        "version": {
+          "type": "integer",
+          "description": "Schema version (currently 1)."
+        },
+        "updatedAt": {
+          "type": "number",
+          "description": "Epoch milliseconds when this profile was last modified."
+        },
+        "stateJson": {
+          "type": "string",
+          "description": "Serialized JSON of user weights, programs, activeProgram, currentDayIndex, equipment, customWorkout, exerciseSettings, customExercises, programMode, and autoIncrement.",
+          "maxLength": 250000
+        }
+      },
+      "required": ["ownerId", "version", "updatedAt", "stateJson"]
+    },
+    "WorkoutSession": {
+      "title": "Logged Workout Session",
+      "description": "A single completed strength-training session owned by one signed-in user.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owner.",
+          "maxLength": 128
+        },
+        "sessionKey": {
+          "type": "string",
+          "description": "Stable per-user identifier for deduplicating sessions across devices.",
+          "maxLength": 120,
+          "pattern": "^[a-zA-Z0-9._:-]+$"
+        },
+        "date": {
+          "type": "number",
+          "description": "Epoch milliseconds when the workout took place."
+        },
+        "programName": {
+          "type": "string",
+          "description": "Program or custom workout name.",
+          "maxLength": 120
+        },
+        "dayLabel": {
+          "type": "string",
+          "description": "Program day label (empty string for custom workouts).",
+          "maxLength": 60
+        },
+        "updatedAt": {
+          "type": "number",
+          "description": "Epoch milliseconds when this session document was last updated."
+        },
+        "payloadJson": {
+          "type": "string",
+          "description": "Serialized JSON of the workout session including exercises, sets, reps, weights, rests, and notes.",
+          "maxLength": 100000
+        }
+      },
+      "required": ["ownerId", "sessionKey", "date", "programName", "dayLabel", "updatedAt", "payloadJson"]
+    }
+  },
+  "firestore": {
+    "/profiles/{userId}": {
+      "schema": "UserProfile",
+      "description": "Single private settings/programs document per authenticated user (doc ID == uid)."
+    },
+    "/workouts/{workoutId}": {
+      "schema": "WorkoutSession",
+      "description": "Per-session workout history documents scoped by ownerId (doc ID == {uid}_{sessionKey})."
+    }
+  }
+}

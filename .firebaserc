@@ -1,0 +1,6 @@
+{
+  "projects": {
+    "default": "intelligent-run-qskhn",
+    "production": "intelligent-run-qskhn"
+  }
+}
