@@ -1,12 +1,20 @@
-// Simple offline-capable service worker for StrengthTracker.
-// App shell is cached on install; same-origin GETs use stale-while-revalidate
-// so the installed PWA keeps working without a network connection.
-const CACHE = "strengthtracker-v2";
+// Offline-capable service worker for StrengthTracker.
+// Build-time stamping replaces the cache version on every deploy so browsers
+// always detect updates and evict old asset caches automatically.
+const CACHE = "strengthtracker-__BUILD_ID__";
 const APP_SHELL = ["/", "/index.html", "/manifest.webmanifest", "/icon-192.png", "/icon-512.png"];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
-    caches.open(CACHE).then((cache) => cache.addAll(APP_SHELL)).then(() => self.skipWaiting())
+    caches.open(CACHE)
+      .then((cache) => Promise.all(
+        APP_SHELL.map((url) =>
+          fetch(url, { cache: "no-cache" })
+            .then((res) => (res && res.status === 200 ? cache.put(url, res) : null))
+            .catch(() => cache.add(url).catch(() => null))
+        )
+      ))
+      .then(() => self.skipWaiting())
   );
 });
 
@@ -16,6 +24,10 @@ self.addEventListener("activate", (event) => {
       .then((keys) => Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k))))
       .then(() => self.clients.claim())
   );
+});
+
+self.addEventListener("message", (event) => {
+  if (event.data?.type === "SKIP_WAITING") self.skipWaiting();
 });
 
 // Tapping the ongoing-workout notification (or its action) focuses the app,
@@ -35,15 +47,21 @@ self.addEventListener("fetch", (event) => {
   if (request.method !== "GET") return;
   const url = new URL(request.url);
   if (url.origin !== self.location.origin) return;
+  // Never serve /sw.js from Cache Storage.
+  if (url.pathname === "/sw.js") return;
 
-  // SPA navigations: fetch fresh shell and update cache; fall back to cache offline.
+  // SPA navigations: always try network with cache-bypass first, update cached
+  // shell on success, and fall back to cache when offline.
   if (request.mode === "navigate") {
     event.respondWith(
-      fetch(request)
+      fetch(request, { cache: "no-cache" })
         .then((res) => {
-          if (res && res.status === 200 && url.pathname === "/") {
+          if (res && res.status === 200 && (url.pathname === "/" || url.pathname === "/index.html")) {
             const copy = res.clone();
-            caches.open(CACHE).then((cache) => cache.put("/index.html", copy));
+            caches.open(CACHE).then((cache) => {
+              cache.put("/index.html", copy.clone());
+              cache.put("/", copy);
+            });
           }
           return res;
         })
